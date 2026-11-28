@@ -1,5 +1,5 @@
 import "fake-indexeddb/auto";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { User } from "@supabase/supabase-js";
 import { useAuth } from "@/components/auth/useAuth";
 import { db } from "@/lib/db/dexie";
@@ -9,7 +9,7 @@ import { useAttemptStore } from "@/store/attempt";
 import { solutionAccess } from "./access";
 import { unlockAttemptSolutions, unlockProblemSolutions } from "./unlock";
 
-const { getUser } = vi.hoisted(() => ({ getUser: vi.fn() }));
+const { getUser, unlockFetch } = vi.hoisted(() => ({ getUser: vi.fn(), unlockFetch: vi.fn() }));
 vi.mock("@/lib/supabase/browser", () => ({ supabaseBrowser: () => ({ auth: { getUser } }) }));
 const user = { id: "11111111-1111-4111-8111-111111111111" } as User;
 beforeEach(async () => {
@@ -23,7 +23,11 @@ beforeEach(async () => {
   useAuth.setState({ status: "signed-in", user });
   getUser.mockResolvedValue({ data: { user }, error: null });
   useAttemptStore.getState().load(newAttempt("url-shortener"));
+  unlockFetch.mockImplementation(async () => Response.json({ viewerId: user.id }));
+  vi.stubGlobal("fetch", unlockFetch);
 });
+
+afterEach(() => vi.unstubAllGlobals());
 
 describe("solutions require a live account", () => {
   it.each(["signed-out", "disabled"] as const)(
@@ -48,6 +52,7 @@ describe("solutions require a live account", () => {
       await expect(unlockAttemptSolutions("url-shortener", id)).rejects.toThrow(/Sign in/);
       await expect(unlockProblemSolutions("url-shortener")).rejects.toThrow(/Sign in/);
       expect(getUser).not.toHaveBeenCalled();
+      expect(unlockFetch).not.toHaveBeenCalled();
       expect(useAttemptStore.getState().meta!.solutionViewedBeforeSubmit).toBe(false);
       expect(await solutionsPeeked("url-shortener")).toBe(false);
     },
@@ -71,6 +76,25 @@ describe("solutions require a live account", () => {
     expect(useAttemptStore.getState().meta!.solutionViewedBeforeSubmit).toBe(true);
     await unlockProblemSolutions("rate-limiter");
     expect(await solutionsPeeked("rate-limiter")).toBe(true);
+  });
+  it("records the unlock on the server before any local penalty", async () => {
+    const id = useAttemptStore.getState().meta!.id;
+    await unlockAttemptSolutions("url-shortener", id);
+    expect(unlockFetch).toHaveBeenCalledWith("/api/problems/url-shortener/unlock", {
+      method: "POST",
+      cache: "no-store",
+    });
+  });
+  it("changes nothing locally when the server refuses or answers for another account", async () => {
+    const id = useAttemptStore.getState().meta!.id;
+    unlockFetch.mockResolvedValueOnce(Response.json({ error: "Unavailable" }, { status: 503 }));
+    await expect(unlockAttemptSolutions("url-shortener", id)).rejects.toThrow("Unavailable");
+    unlockFetch.mockResolvedValueOnce(
+      Response.json({ viewerId: "22222222-2222-4222-8222-222222222222" }),
+    );
+    await expect(unlockProblemSolutions("url-shortener")).rejects.toThrow(/Sign in/);
+    expect(useAttemptStore.getState().meta!.solutionViewedBeforeSubmit).toBe(false);
+    expect(await solutionsPeeked("url-shortener")).toBe(false);
   });
   it("doesn't unlock a different attempt opened during verification", async () => {
     const oldId = useAttemptStore.getState().meta!.id;

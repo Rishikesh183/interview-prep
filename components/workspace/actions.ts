@@ -2,6 +2,7 @@ import { saveAttempt } from "@/lib/db/attempts";
 import { assertSubmissionUser, verifySubmissionUser } from "@/lib/auth/submission";
 import { forfeitsPoints } from "@/lib/db/mySolutions";
 import { recordResult } from "@/lib/db/progress";
+import { requestSubmission } from "@/lib/submissions/client";
 import { computePoints, type PointsBreakdown } from "@/lib/points";
 import type { Problem } from "@/lib/schema";
 import { runAttemptTests } from "@/lib/tests/context";
@@ -28,7 +29,10 @@ export function pointsIfSubmitted(problem: Problem): PointsBreakdown | null {
   });
 }
 
-/** Final test run → points → lock the attempt → fold into the best-so-far progress. */
+/**
+ * Final test run → server scores and records the design → lock the attempt → fold into the
+ * local best-so-far. Points always come from the server, never from this browser.
+ */
 export async function submitAttempt(problem: Problem): Promise<PointsBreakdown | null> {
   const expectedId = useAttemptStore.getState().meta?.id;
   const userId = await verifySubmissionUser();
@@ -42,10 +46,17 @@ export async function submitAttempt(problem: Problem): Promise<PointsBreakdown |
   assertSubmissionUser(userId);
   const meta = useAttemptStore.getState().meta;
   if (!meta?.testRun || meta.status !== "in_progress" || meta.id !== attempt.id) return null;
-  if (forfeit && !meta.solutionViewedBeforeSubmit) useAttemptStore.getState().unlockSolutions();
-  const score = scoreTests(problem.tests, meta.testRun.results);
-  const breakdown = pointsIfSubmitted(problem)!;
-  useAttemptStore.getState().submit(breakdown.points);
+  const server = await requestSubmission(
+    { ...attempt, solutionViewedBeforeSubmit: forfeit || meta.solutionViewedBeforeSubmit },
+    userId,
+  );
+  assertSubmissionUser(userId);
+  const latest = useAttemptStore.getState().meta;
+  if (latest?.id !== attempt.id || latest.status !== "in_progress") return null;
+  if (server.forfeited && !latest.solutionViewedBeforeSubmit)
+    useAttemptStore.getState().unlockSolutions();
+  useAttemptStore.getState().setTestRun({ ranAt: Date.now(), results: server.results });
+  useAttemptStore.getState().submit(server.points);
   // Written now rather than by the debounced autosave: a submit must survive leaving the page.
   const submitted = snapshotAttempt();
   if (submitted)
@@ -56,10 +67,16 @@ export async function submitAttempt(problem: Problem): Promise<PointsBreakdown |
     );
   await recordResult({
     problemId: problem.id,
-    points: breakdown.points,
-    ratio: score.ratio,
-    solved: score.solved,
+    points: server.points,
+    ratio: server.ratio,
+    solved: server.solved,
     at: Date.now(),
   });
-  return breakdown;
+  return {
+    points: server.points,
+    base: server.base,
+    ratio: server.ratio,
+    hintMultiplier: server.hintMultiplier,
+    forfeited: server.forfeited,
+  };
 }

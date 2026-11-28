@@ -67,19 +67,14 @@ const pushNow = () => {
 
 /** Watch only cloud-backed records; local history must not trigger network traffic. */
 async function dirtySummary(userId: string) {
-  const [progress, solutions, drafts] = await Promise.all([
-    db().progress.toArray(),
+  const [solutions, drafts] = await Promise.all([
     db().mySolutions.toArray(),
     db().drafts.where("userId").equals(userId).toArray(),
   ]);
-  const progressDirty = progress.filter((p) => (p.pushedAt ?? -1) < p.updatedAt).length;
   const solutionsDirty = solutions.filter(
     (s) => s.deletedAt !== undefined || (s.pushedAt ?? -1) < s.updatedAt,
   ).length;
-  return {
-    count: progressDirty + solutionsDirty + drafts.filter((r) => r.dirty && !r.remote).length,
-    progressChanged: progressDirty > 0,
-  };
+  return { count: solutionsDirty + drafts.filter((r) => r.dirty && !r.remote).length };
 }
 
 export function startSync(client: SupabaseClient, userId: string): void {
@@ -91,17 +86,14 @@ export function startSync(client: SupabaseClient, userId: string): void {
   });
 
   subscription = liveQuery(() => dirtySummary(userId)).subscribe({
-    next: ({ count, progressChanged }) => {
+    next: ({ count }) => {
       if (!count) return;
-      if (progressChanged) void pushNow();
-      else {
-        firstDirtyAt ??= Date.now();
-        clearTimeout(timer);
-        timer = setTimeout(
-          () => void pushNow(),
-          Math.max(0, Math.min(PUSH_DEBOUNCE_MS, 15000 - (Date.now() - firstDirtyAt))),
-        );
-      }
+      firstDirtyAt ??= Date.now();
+      clearTimeout(timer);
+      timer = setTimeout(
+        () => void pushNow(),
+        Math.max(0, Math.min(PUSH_DEBOUNCE_MS, 15000 - (Date.now() - firstDirtyAt))),
+      );
     },
   });
 

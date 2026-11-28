@@ -5,7 +5,6 @@ import {
   DraftRowSchema,
   DraftWriteResultSchema,
   type MySolutionRow,
-  type ProgressRow,
 } from "@/lib/schema";
 import type { RemoteProfile } from "./engine";
 
@@ -38,12 +37,6 @@ export function supabaseRemote(client: SupabaseClient, userId: string): RemotePr
         const parsed = ProgressRowSchema.safeParse(row);
         return parsed.success ? [parsed.data] : [];
       });
-    },
-    async upsertProgress(rows: ProgressRow[]) {
-      const { error } = await client
-        .from("progress")
-        .upsert(rows, { onConflict: "user_id,problem_id" });
-      fail("progress push", error);
     },
     async listMySolutions() {
       const { data, error } = await client.from("my_solutions").select("*").eq("user_id", userId);

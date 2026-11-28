@@ -39,7 +39,14 @@ export async function saveMySolution(
 }
 
 export async function renameMySolution(id: string, title: string): Promise<void> {
-  await db().mySolutions.update(id, { title: title.trim() || "Untitled", updatedAt: Date.now() });
+  await db()
+    .mySolutions.where("id")
+    .equals(id)
+    .modify((s) => {
+      s.title = title.trim() || "Untitled";
+      // Another device's clock may be ahead; a rename must still count as an unpushed edit.
+      s.updatedAt = Math.max(Date.now(), s.updatedAt + 1);
+    });
 }
 
 /** Never-synced rows go at once; synced ones are marked so the server copy is deleted too. */

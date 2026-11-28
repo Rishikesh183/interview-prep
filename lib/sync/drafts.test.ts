@@ -37,7 +37,6 @@ function server() {
   const rows = new Map<string, DraftRow>();
   const remote: RemoteProfile = {
     listProgress: async () => [],
-    upsertProgress: async () => {},
     listMySolutions: async () => [],
     upsertMySolutions: async () => {},
     removeMySolutions: async () => {},

@@ -58,21 +58,21 @@ export function SolutionsView({ problem }: { problem: Problem }) {
 
         {auth.status !== "signed-in" || !auth.user ? (
           <SolutionSignIn status={auth.status} returnTo={`/problems/${problem.id}/solutions`} />
-        ) : unlocked === undefined ? null : unlocked ? (
+        ) : unlocked === undefined ? null : unlocked && !content.locked ? (
           content.problem ? (
             <Unlocked problem={content.problem} />
           ) : (
             <SolutionLoading error={content.error} retry={content.retry} />
           )
         ) : (
-          <Locked problem={problem} />
+          <Locked problem={problem} onUnlocked={content.retry} />
         )}
       </main>
     </>
   );
 }
 
-function Locked({ problem }: { problem: Problem }) {
+function Locked({ problem, onUnlocked }: { problem: Problem; onUnlocked: () => void }) {
   const [unlocking, setUnlocking] = useState(false);
   const onUnlock = async () => {
     if (unlocking) return;
@@ -83,6 +83,7 @@ function Locked({ problem }: { problem: Problem }) {
     setUnlocking(true);
     try {
       await unlockProblemSolutions(problem.id);
+      onUnlocked();
     } catch (error) {
       toast.error(error instanceof Error ? error.message : "Couldn't unlock solutions.");
     } finally {

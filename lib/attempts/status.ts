@@ -1,4 +1,4 @@
-import type { Attempt } from "@/lib/schema";
+import type { Attempt, Progress } from "@/lib/schema";
 
 export type ProblemStatus = "todo" | "attempted" | "solved";
 
@@ -17,8 +17,12 @@ export function isSolved(attempt: Pick<Attempt, "status" | "testRun">): boolean 
   return core.length > 0 && core.every((r) => r.passed);
 }
 
-export function statusByProblem(attempts: Attempt[]): Map<string, ProblemStatus> {
+export function statusByProblem(
+  attempts: Attempt[],
+  progress: ReadonlyMap<string, Progress> = new Map(),
+): Map<string, ProblemStatus> {
   const out = new Map<string, ProblemStatus>();
+  for (const [id, p] of progress) out.set(id, p.solvedAt === undefined ? "attempted" : "solved");
   for (const a of attempts) {
     if (isSolved(a)) out.set(a.problemId, "solved");
     else if (!out.has(a.problemId)) out.set(a.problemId, "attempted");

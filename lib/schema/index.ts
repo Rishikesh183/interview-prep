@@ -15,3 +15,4 @@ export * from "./mySolution";
 export * from "./walkthrough";
 export * from "./leaderboard";
 export * from "./draft";
+export * from "./submission";

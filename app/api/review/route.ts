@@ -1,5 +1,5 @@
 import { handleAiRequest } from "@/lib/ai/http";
-import { configForTier } from "@/lib/ai/openrouter";
+import { AiError, configForTier } from "@/lib/ai/openrouter";
 import { cachedReview } from "@/lib/ai/service";
 import { ReviewRequestSchema } from "@/lib/schema/ai-requests";
 
@@ -12,10 +12,7 @@ export function POST(req: Request) {
   return handleAiRequest(req, ReviewRequestSchema, async (body, problem, ctx) => {
     const config = configForTier(body.tier);
     if (!config) {
-      return Response.json(
-        { error: "Deep review isn't configured: set DEEP_REVIEW_MODEL on the server." },
-        { status: 400 },
-      );
+      throw new AiError("Deep review isn't configured: set DEEP_REVIEW_MODEL on the server.", 400);
     }
     return cachedReview(problem, body.attempt, body.tier, { config, ...ctx });
   });

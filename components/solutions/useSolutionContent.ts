@@ -2,7 +2,7 @@
 
 import { useEffect, useState } from "react";
 import { useAuth } from "@/components/auth/useAuth";
-import { fetchSolutionContent } from "@/lib/solutions/client";
+import { fetchSolutionContent, SolutionLockedError } from "@/lib/solutions/client";
 import type { Problem } from "@/lib/schema";
 
 export function useSolutionContent(problemId: string, enabled: boolean) {
@@ -14,6 +14,7 @@ export function useSolutionContent(problemId: string, enabled: boolean) {
     problemId: string;
     problem?: Problem;
     error?: string;
+    locked?: boolean;
   }>();
   useEffect(() => {
     if (!enabled || status !== "signed-in" || !userId) {
@@ -32,6 +33,7 @@ export function useSolutionContent(problemId: string, enabled: boolean) {
             userId,
             problemId,
             error: error instanceof Error ? error.message : "Couldn't load solutions.",
+            locked: error instanceof SolutionLockedError,
           });
       },
     );
@@ -45,5 +47,11 @@ export function useSolutionContent(problemId: string, enabled: boolean) {
     result.problemId === problemId
       ? result
       : undefined;
-  return { problem: current?.problem, error: current?.error, retry: () => setRetry((v) => v + 1) };
+  return {
+    problem: current?.problem,
+    error: current?.error,
+    /** The server says this account hasn't submitted or unlocked the problem. */
+    locked: current?.locked ?? false,
+    retry: () => setRetry((v) => v + 1),
+  };
 }

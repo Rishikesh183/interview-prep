@@ -10,9 +10,9 @@ No new leaderboard, history or profile table is stored. `public.all_time_leaderb
 
 The SQL function uses a fixed query and empty search path. Execute is revoked from PUBLIC, anon and authenticated; only service_role can invoke it. Its definer privilege is needed to read the selected display-name metadata in auth.users. Existing own-row policies on progress stay intact. `/api/leaderboard` verifies the session with Supabase before calling the function with the server's catalog and verified viewer ID. Its aggregate response is private and never cached across users. No service credential reaches the browser.
 
-Scores use the app's existing practice progress/scoring model. The leaderboard does not introduce a separate score-submission endpoint or an anti-cheat system. History remains local in IndexedDB. Refresh is manual and also follows completed progress syncs; there is no polling timer.
+Only server-verified scores count. Browsers can read but not write `progress`: `POST /api/submissions` re-runs the problem's tests on the submitted design, computes the points and records them through `record_submission` (service role only), which marks the row `verified`. Rows written by browsers before this change stay unverified and are ignored until that user submits the problem again. Hints are reported by the browser and capped at the problem's hint count, and a design copied after viewing the solutions still scores normally on a later attempt (as the practice rules allow), so the board measures recorded practice, not proctored work. History remains local in IndexedDB. Refresh is manual and also follows completed syncs; there is no polling timer.
 
-Migration: `db/migrations/0005_all_time_leaderboard.sql`, registered in the Drizzle migration journal. Apply through the existing database migration workflow with DATABASE_URL configured. The new function does not change the Drizzle table schema.
+Migrations: `db/migrations/0005_all_time_leaderboard.sql`, and `0007_verified_scores.sql` + `0008_server_scoring.sql` for server-side scoring,, registered in the Drizzle migration journal. Apply through the existing database migration workflow with DATABASE_URL configured. The new function does not change the Drizzle table schema.
 
 ## Verification
 

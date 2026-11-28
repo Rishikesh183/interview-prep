@@ -91,7 +91,10 @@ export const reviews = pgTable(
   (t) => [unique("reviews_cache_key").on(t.userId, t.graphHash, t.model), ownRows(t.userId)],
 ).enableRLS();
 
-/** Best result per problem; drives points and mastery. */
+/**
+ * Best result per problem; drives points, mastery and the leaderboard. Browsers can only read
+ * their own rows: `record_submission` (service role) writes after the server re-scores a design.
+ */
 export const progress = pgTable(
   "progress",
   {
@@ -100,8 +103,29 @@ export const progress = pgTable(
     bestPoints: integer("best_points").default(0),
     bestRatio: real("best_ratio").default(0),
     solvedAt: timestamp("solved_at", { withTimezone: true }),
+    /** Scored by the server. Rows written by browsers before this existed stay false. */
+    verified: boolean("verified").notNull().default(false),
   },
-  (t) => [primaryKey({ columns: [t.userId, t.problemId] }), ownRows(t.userId)],
+  (t) => [primaryKey({ columns: [t.userId, t.problemId] }), ownRows(t.userId, "select")],
+).enableRLS();
+
+/** "Unlock anyway" before a first submission: grants solution access and forfeits that score. */
+export const solutionUnlocks = pgTable(
+  "solution_unlocks",
+  {
+    userId: userId(),
+    problemId: text("problem_id").notNull(),
+    unlockedAt: timestamp("unlocked_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.userId, t.problemId] }),
+    ownRows(t.userId, "select"),
+    pgPolicy("own rows (insert)", {
+      for: "insert",
+      to: authenticatedRole,
+      withCheck: sql`${t.userId} = ${authUid}` as SQL,
+    }),
+  ],
 ).enableRLS();
 
 /** One compact current design per question; writes go through the revision-checked RPC. */

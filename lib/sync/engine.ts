@@ -12,7 +12,7 @@ import {
   type DraftWriteResult,
 } from "@/lib/schema";
 import { receiveDraft, sameDraft, queueDraft, draftKey } from "@/lib/db/drafts";
-import { mySolutionToRow, progressToRow, rowToMySolution, rowToProgress } from "./mapping";
+import { mySolutionToRow, rowToMySolution, rowToProgress } from "./mapping";
 
 /** Draft snapshots are separate from, and never transport, attempt history. */
 export type RemoteProfile = {
@@ -23,8 +23,8 @@ export type RemoteProfile = {
     revision: number,
     userId: string,
   ): Promise<DraftWriteResult>;
+  /** Read-only: progress is written by the server when it scores a submission. */
   listProgress(): Promise<ProgressRow[]>;
-  upsertProgress(rows: ProgressRow[]): Promise<void>;
   listMySolutions(): Promise<MySolutionRow[]>;
   upsertMySolutions(rows: MySolutionRow[]): Promise<void>;
   removeMySolutions(ids: string[]): Promise<void>;
@@ -156,8 +156,9 @@ export class SyncEngine {
   }
 
   /**
-   * Saved solutions are created once and rarely renamed: pull the ones this device lacks, drop
-   * local copies the server no longer has (deleted elsewhere), then push local changes.
+   * Saved solutions are created once and rarely renamed: pull the ones this device lacks and
+   * renames of clean rows, drop local copies the server no longer has (deleted elsewhere), then
+   * push local changes.
    */
   async syncMySolutions(): Promise<void> {
     const d = db();
@@ -176,6 +177,19 @@ export class SyncEngine {
     await d.mySolutions.bulkPut(
       remote.filter((r) => !localIds.has(r.id)).map((r) => rowToMySolution(r, now)),
     );
+    const localById = new Map(local.map((s) => [s.id, s]));
+    for (const row of remote) {
+      if (!this.active) return;
+      const mine = localById.get(row.id);
+      const title = row.title || "Untitled";
+      if (!mine || mine.title === title) continue;
+      // Re-read inside the update: a local rename may have landed during the request.
+      await d.mySolutions
+        .where("id")
+        .equals(row.id)
+        .and((s) => s.deletedAt === undefined && (s.pushedAt ?? -1) >= s.updatedAt)
+        .modify({ title });
+    }
     await this.pushMySolutions();
   }
 
@@ -198,7 +212,10 @@ export class SyncEngine {
     return deleted.length + dirty.length;
   }
 
-  /** Best-of-both merge of local and server progress, then upload whatever the server lacks. */
+  /**
+   * Best-of-both merge of server progress into this device. Nothing is uploaded: the server
+   * records progress itself when it scores a submission (/api/submissions).
+   */
   async syncProgress(): Promise<void> {
     const d = db();
     const now = Date.now();
@@ -217,23 +234,10 @@ export class SyncEngine {
       }
       await d.progress.bulkPut([...local.values()]);
     });
-    await this.pushProgress();
-  }
-
-  private async pushProgress(): Promise<number> {
-    if (!this.active) return 0;
-    const dirty = (await listProgress()).filter((p) => (p.pushedAt ?? -1) < p.updatedAt);
-    if (!dirty.length) return 0;
-    await this.remote.upsertProgress(dirty.map((p) => progressToRow(p, this.userId)));
-    if (!this.active) return 0;
-    await Promise.all(
-      dirty.map((p) => db().progress.update(p.problemId, { pushedAt: p.updatedAt })),
-    );
-    return dirty.length;
   }
 
   /** Local attempt edits are not part of the cloud dirty set. */
   async pushDirty(): Promise<number> {
-    return (await this.pushProgress()) + (await this.pushMySolutions()) + (await this.pushDrafts());
+    return (await this.pushMySolutions()) + (await this.pushDrafts());
   }
 }

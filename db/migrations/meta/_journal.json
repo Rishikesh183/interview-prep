@@ -50,6 +50,20 @@
       "when": 1793680244759,
       "tag": "0006_design_drafts",
       "breakpoints": true
+    },
+    {
+      "idx": 7,
+      "version": "7",
+      "when": 1795846598770,
+      "tag": "0007_verified_scores",
+      "breakpoints": true
+    },
+    {
+      "idx": 8,
+      "version": "7",
+      "when": 1795846600205,
+      "tag": "0008_server_scoring",
+      "breakpoints": true
     }
   ]
 }

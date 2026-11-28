@@ -9,7 +9,7 @@ import { useAuth } from "@/components/auth/useAuth";
 import { SolutionSignIn, SolutionLoading } from "@/components/solutions/SolutionAccessNotice";
 import { useSolutionContent } from "@/components/solutions/useSolutionContent";
 import { solutionAccess } from "@/lib/solutions/access";
-import { unlockAttemptSolutions } from "@/lib/solutions/unlock";
+import { unlockAttemptSolutions, unlockProblemSolutions } from "@/lib/solutions/unlock";
 import type { Problem } from "@/lib/schema";
 import { useAttemptStore } from "@/store/attempt";
 
@@ -51,7 +51,7 @@ export function SolutionsGate({
       />
     );
   if (unlocked === undefined) return null;
-  if (unlocked)
+  if (unlocked && !content.locked)
     return content.problem ? (
       <>{children(content.problem)}</>
     ) : (
@@ -66,8 +66,14 @@ export function SolutionsGate({
     if (!ok) return;
     setUnlocking(true);
     try {
-      if (!(await unlockAttemptSolutions(problem.id, meta.id)))
+      // A submitted attempt (e.g. from before submissions were recorded on the server) has
+      // nothing left to forfeit locally; record the unlock for the problem instead.
+      if (meta.status !== "in_progress") {
+        await unlockProblemSolutions(problem.id);
+        content.retry();
+      } else if (!(await unlockAttemptSolutions(problem.id, meta.id)))
         toast.error("The active attempt changed. Try unlocking again.");
+      else content.retry();
     } catch (error) {
       toast.error(error instanceof Error ? error.message : "Couldn't unlock solutions.");
     } finally {

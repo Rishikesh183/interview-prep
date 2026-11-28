@@ -22,7 +22,7 @@ import { attemptToRow, rowToAttempt } from "./mapping";
 
 const USER = "11111111-1111-4111-8111-111111111111";
 
-/** In-memory server with the same last-write-wins rule as the Postgres trigger. */
+/** In-memory server; progress only changes through recordOnServer, like the real database. */
 function fakeServer() {
   const progress = new Map<string, ProgressRow>();
   const solutions = new Map<string, MySolutionRow>();
@@ -40,25 +40,23 @@ function fakeServer() {
       throw new Error("History must never be deleted remotely");
     }),
   };
+  /** What /api/submissions does through record_submission, with the keep-best trigger's rule. */
+  const recordOnServer = (...batch: ProgressRow[]) => {
+    for (const row of batch) {
+      const old = progress.get(row.problem_id);
+      const solved = [old?.solved_at, row.solved_at].filter((x): x is string => Boolean(x)).sort();
+      progress.set(row.problem_id, {
+        ...row,
+        best_points: Math.max(old?.best_points ?? 0, row.best_points ?? 0),
+        best_ratio: Math.max(old?.best_ratio ?? 0, row.best_ratio ?? 0),
+        solved_at: solved[0] ?? null,
+      });
+    }
+  };
   const remote: RemoteProfile & typeof attemptTransport = {
     ...attemptTransport,
     async listProgress() {
       return [...progress.values()].map((r) => structuredClone(r));
-    },
-    async upsertProgress(batch) {
-      // Same rule as the keep-best trigger.
-      for (const row of batch) {
-        const old = progress.get(row.problem_id);
-        const solved = [old?.solved_at, row.solved_at]
-          .filter((x): x is string => Boolean(x))
-          .sort();
-        progress.set(row.problem_id, {
-          ...row,
-          best_points: Math.max(old?.best_points ?? 0, row.best_points ?? 0),
-          best_ratio: Math.max(old?.best_ratio ?? 0, row.best_ratio ?? 0),
-          solved_at: solved[0] ?? null,
-        });
-      }
     },
     async listMySolutions() {
       return [...solutions.values()].map((r) => structuredClone(r));
@@ -71,7 +69,7 @@ function fakeServer() {
       ids.forEach((id) => solutions.delete(id));
     },
   };
-  return { progress, solutions, remote, attemptTransport };
+  return { progress, solutions, remote, attemptTransport, recordOnServer };
 }
 
 async function wipeDevice() {
@@ -131,30 +129,20 @@ describe("SyncEngine", () => {
     expect(await getProgress("url-shortener")).toMatchObject({ bestPoints: 10, bestRatio: 1 });
   });
 
-  it("marks only the uploaded progress version as pushed without overwriting a newer submit", async () => {
+  it("never uploads progress: only the server records scores", async () => {
     const server = fakeServer();
     await recordResult({
       problemId: "url-shortener",
-      points: 5,
-      ratio: 0.5,
-      solved: false,
+      points: 40,
+      ratio: 1,
+      solved: true,
       at: 1000,
     });
-    vi.spyOn(server.remote, "upsertProgress").mockImplementation(async () => {
-      await recordResult({
-        problemId: "url-shortener",
-        points: 10,
-        ratio: 1,
-        solved: true,
-        at: 2000,
-      });
-    });
-    await new SyncEngine(server.remote, USER).pushDirty();
-    expect(await getProgress("url-shortener")).toMatchObject({
-      bestPoints: 10,
-      updatedAt: 2000,
-      pushedAt: 1000,
-    });
+    const engine = new SyncEngine(server.remote, USER);
+    await engine.syncAll();
+    await engine.pushDirty();
+    expect(server.progress.size).toBe(0);
+    expect(await getProgress("url-shortener")).toMatchObject({ bestPoints: 40 });
   });
 
   it("does not overwrite a solution renamed during its upload", async () => {
@@ -207,15 +195,14 @@ describe("SyncEngine", () => {
 
   it("syncs progress across devices and never lowers it", async () => {
     const server = fakeServer();
-    await recordResult({
-      problemId: "url-shortener",
-      points: 18,
-      ratio: 0.9,
-      solved: true,
-      at: 1_000,
+    // Laptop submits: the server scores it and records the result.
+    server.recordOnServer({
+      user_id: USER,
+      problem_id: "url-shortener",
+      best_points: 18,
+      best_ratio: 0.9,
+      solved_at: new Date(1_000).toISOString(),
     });
-    await new SyncEngine(server.remote, USER).syncAll();
-    expect(server.progress.get("url-shortener")).toMatchObject({ best_points: 18 });
 
     // Phone: worse local result for the same problem, then sync.
     await wipeDevice();

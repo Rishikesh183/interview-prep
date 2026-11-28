@@ -107,13 +107,12 @@ export function SettingsView() {
       </Card>
       <Card title="Storage">
         <p className="text-sm">
-          Drafts and attempt history are stored only in this browser, using IndexedDB. They are not
-          uploaded to Supabase and do not follow you to another device.
+          Attempt history, timers and reviews are stored only in this browser, using IndexedDB.
         </p>
         <p className="text-muted-foreground mt-2 text-sm">
-          When signed in, only your best progress per problem and solutions you explicitly save are
-          synced. Clearing site data removes local history; export any designs you want to keep
-          first.
+          When signed in, the latest design per question, your best progress and solutions you
+          explicitly save are synced. Clearing site data removes local history; export any designs
+          you want to keep first.
         </p>
       </Card>
     </div>

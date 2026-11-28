@@ -31,8 +31,8 @@ function StatusIcon({ status }: { status: ProblemStatus }) {
 
 export function ProblemTable({ problems }: { problems: ProblemSummary[] }) {
   const attempts = useAttempts();
-  const statuses = useMemo(() => statusByProblem(attempts ?? []), [attempts]);
   const progress = useProgress();
+  const statuses = useMemo(() => statusByProblem(attempts ?? [], progress), [attempts, progress]);
   const [track, setTrack] = useState<"backend" | "frontend" | "all">("backend");
   const selected = problems.filter((p) => track === "all" || p.track === track);
   const [query, setQuery] = useState("");

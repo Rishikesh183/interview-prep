@@ -3,7 +3,9 @@ import { cn } from "@/lib/utils";
 
 const components: Components = {
   p: ({ children }) => <p className="leading-relaxed [&:not(:first-child)]:mt-2">{children}</p>,
-  strong: ({ children }) => <strong className="font-semibold text-[var(--ink)]">{children}</strong>,
+  strong: ({ children }) => (
+    <strong className="font-semibold text-[var(--lx-ink)]">{children}</strong>
+  ),
   em: ({ children }) => <em>{children}</em>,
   code: ({ children }) => (
     <code className="rounded bg-[var(--secondary)] px-1 py-0.5 font-mono text-[0.85em]">

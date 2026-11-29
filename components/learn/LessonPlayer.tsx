@@ -4,6 +4,7 @@ import {
   ArrowLeft,
   ArrowRight,
   Check,
+  CircleCheck,
   Eye,
   Lightbulb,
   Maximize2,
@@ -38,12 +39,12 @@ const MARK = {
   add: { sign: "+", color: "var(--tone-good)" },
   change: { sign: "~", color: "var(--tone-normal)" },
   warn: { sign: "!", color: "var(--tone-bad)" },
-  result: { sign: "=", color: "var(--rust)" },
+  result: { sign: "=", color: "var(--lx-accent)" },
   note: { sign: "#", color: "var(--muted-foreground)" },
 } as const;
 
 const METRIC_TONE: Record<Metric["tone"], string> = {
-  normal: "border-[var(--line-strong)]",
+  normal: "border-[var(--lx-line-strong)]",
   good: "border-[var(--tone-good)] text-[var(--tone-good)]",
   warn: "border-[var(--tone-warn)] text-[var(--tone-warn)]",
   bad: "border-[var(--tone-bad)] text-[var(--tone-bad)]",
@@ -162,12 +163,12 @@ export function LessonPlayer({ lesson, next }: { lesson: Lesson; next: Next }) {
   return (
     <section aria-label="Interactive lesson" className="space-y-4">
       {/* Step pips */}
-      <ol className="flex flex-wrap items-center gap-1.5" aria-label="Lesson steps">
+      <ol className="flex items-center gap-1" aria-label="Lesson steps">
         {lesson.steps.map((s, i) => {
           const seen = i <= Math.max(index, progress?.maxStep ?? 0) || !!progress?.completedAt;
           const current = i === index && !finished;
           return (
-            <li key={i}>
+            <li key={i} className="flex-1">
               <button
                 type="button"
                 onClick={() => go(i)}
@@ -175,22 +176,31 @@ export function LessonPlayer({ lesson, next }: { lesson: Lesson; next: Next }) {
                 aria-label={`Step ${i + 1}: ${s.title}`}
                 aria-current={current ? "step" : undefined}
                 className={cn(
-                  "block h-3 rounded-full border-[1.5px] border-[var(--ink)] transition-all",
-                  current ? "w-10" : "w-5 hover:w-7",
-                  !seen && "opacity-40",
+                  "block w-full rounded-full py-1.5 transition-all focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--lx-accent)]",
                 )}
-                style={{ background: seen ? `var(--kind-${s.kind})` : "transparent" }}
-              />
+              >
+                <span
+                  className={cn(
+                    "block rounded-full transition-all",
+                    current ? "h-2" : "h-1",
+                    current
+                      ? "bg-[var(--lx-accent)]"
+                      : seen
+                        ? "bg-[color-mix(in_oklab,var(--lx-accent)_45%,var(--lx-line))]"
+                        : "bg-[var(--lx-line)] hover:bg-[var(--lx-line-strong)]",
+                  )}
+                />
+              </button>
             </li>
           );
         })}
-        <li className="text-muted-foreground ml-2 font-mono text-xs">
+        <li className="text-muted-foreground ml-3 shrink-0 text-xs tabular-nums">
           {finished ? "done" : `${index + 1} / ${total}`}
         </li>
       </ol>
 
       {resumeAt !== null && (
-        <div className="paper-card-soft lesson-rise flex flex-wrap items-center justify-between gap-3 px-4 py-3 text-sm">
+        <div className="lx-card-soft lesson-rise flex flex-wrap items-center justify-between gap-3 px-4 py-3 text-sm">
           <span>
             Welcome back. Continue at step {resumeAt + 1}: <b>{lesson.steps[resumeAt]?.title}</b>
           </span>
@@ -209,15 +219,15 @@ export function LessonPlayer({ lesson, next }: { lesson: Lesson; next: Next }) {
         {/* Stage */}
         <div
           ref={stage}
-          className="paper-card flex min-h-0 flex-col overflow-hidden bg-[var(--card)]"
+          className="lx-card flex min-h-0 flex-col overflow-hidden bg-[var(--lx-surface)]"
         >
-          <div className="flex flex-wrap items-center gap-2 border-b-[1.5px] border-[var(--ink)] px-3 py-2">
+          <div className="flex flex-wrap items-center gap-2 border-b border-[var(--lx-line)] px-3 py-2">
             <div className="flex min-h-7 flex-1 flex-wrap gap-1.5">
               {metrics.map((m) => (
                 <span
                   key={m.label}
                   className={cn(
-                    "lesson-rise rounded-full border-[1.5px] bg-[var(--sheet)] px-2.5 py-0.5 font-mono text-[11px]",
+                    "lesson-rise rounded-md border bg-[var(--lx-surface)] px-2 py-0.5 text-[11px] tabular-nums",
                     METRIC_TONE[m.tone],
                   )}
                 >
@@ -256,7 +266,7 @@ export function LessonPlayer({ lesson, next }: { lesson: Lesson; next: Next }) {
               <Maximize2 />
             </Button>
           </div>
-          <div className="paper-grid flex flex-1 items-center bg-[var(--sheet)]">
+          <div className="lx-grid flex flex-1 items-center bg-[var(--lx-sunken)]">
             <div
               className="relative max-h-[560px] min-h-[260px] w-full p-2 [:fullscreen_&]:max-h-none"
               style={{ aspectRatio: `${bounds.w} / ${bounds.h}` }}
@@ -270,7 +280,7 @@ export function LessonPlayer({ lesson, next }: { lesson: Lesson; next: Next }) {
               />
             </div>
           </div>
-          <p className="text-muted-foreground border-t border-[var(--line)] px-3 py-1.5 text-[11px]">
+          <p className="text-muted-foreground border-t border-[var(--lx-line)] px-3 py-1.5 text-[11px]">
             Dots are requests · dashed lines are async · <kbd className="font-mono">←</kbd>{" "}
             <kbd className="font-mono">→</kbd> steps · <kbd className="font-mono">Space</kbd> pause
             · <kbd className="font-mono">R</kbd> replay
@@ -281,16 +291,16 @@ export function LessonPlayer({ lesson, next }: { lesson: Lesson; next: Next }) {
         {finished ? (
           <Completion lesson={lesson} next={next} onReplay={() => go(0)} />
         ) : (
-          <article key={index} className="paper-card lesson-rise flex flex-col gap-4 p-5">
+          <article key={index} className="lx-card lesson-rise flex flex-col gap-4 p-5">
             <div className="flex items-center justify-between gap-2">
               <span
-                className="rounded-full border-[1.5px] border-[var(--ink)] px-2.5 py-0.5 font-mono text-[11px] font-semibold tracking-wide uppercase"
+                className="rounded-md px-2 py-0.5 text-[11px] font-semibold tracking-wide uppercase"
                 style={{ background: `var(--kind-${step.kind})` }}
               >
                 {KIND_LABEL[step.kind]}
               </span>
               <span className="flex items-center gap-1">
-                <span className="text-muted-foreground font-mono text-xs">
+                <span className="text-muted-foreground text-xs tabular-nums">
                   Step {index + 1} of {total}
                 </span>
                 <Button
@@ -305,32 +315,30 @@ export function LessonPlayer({ lesson, next }: { lesson: Lesson; next: Next }) {
               </span>
             </div>
             {step.stage && (
-              <p className="-mb-2 font-mono text-[11px] font-semibold tracking-wider text-[var(--rust)] uppercase">
+              <p className="-mb-2 text-[11px] font-semibold tracking-wider text-[var(--lx-accent)] uppercase">
                 {step.stage}
               </p>
             )}
-            <h2 className="font-mono text-xl leading-tight font-semibold tracking-tight">
-              {step.title}
-            </h2>
+            <h2 className="text-xl leading-tight font-semibold tracking-tight">{step.title}</h2>
             {hidden && step.yourTurn ? (
               <YourTurn prompt={step.yourTurn} onReveal={reveal} />
             ) : (
               <>
-                <StepText className="text-[15px] text-[var(--ink-soft)]">{step.body}</StepText>
+                <StepText className="text-[15px] text-[var(--lx-ink-soft)]">{step.body}</StepText>
 
                 {step.tip && (
-                  <div className="flex gap-2 rounded-xl border-[1.5px] border-dashed border-[var(--rust)] bg-[var(--sheet)] p-3 text-sm">
-                    <Lightbulb className="mt-0.5 size-4 shrink-0 text-[var(--rust)]" />
+                  <div className="flex gap-2 rounded-xl border-l-4 border-[var(--lx-accent)] bg-[var(--lx-accent-soft)] p-3 text-sm">
+                    <Lightbulb className="mt-0.5 size-4 shrink-0 text-[var(--lx-accent)]" />
                     <span>{step.tip}</span>
                   </div>
                 )}
 
                 {step.changes.length > 0 && (
                   <div>
-                    <h3 className="text-muted-foreground mb-1.5 font-mono text-[11px] font-semibold tracking-wider uppercase">
+                    <h3 className="text-muted-foreground mb-1.5 text-[11px] font-semibold tracking-wider uppercase">
                       What changed
                     </h3>
-                    <ul className="space-y-1 font-mono text-[12.5px]">
+                    <ul className="space-y-1 text-[13.5px]">
                       {step.changes.map((line, i) => {
                         const { mark, text } = parseChange(line);
                         return (
@@ -359,7 +367,7 @@ export function LessonPlayer({ lesson, next }: { lesson: Lesson; next: Next }) {
               <Button variant="outline" onClick={() => go(index - 1)} disabled={index === 0}>
                 <ArrowLeft /> Back
               </Button>
-              <Button onClick={forward} className="border-[1.5px] border-[var(--ink)]">
+              <Button onClick={forward}>
                 {hidden ? (
                   <>
                     Reveal answer <Eye />
@@ -385,14 +393,16 @@ export function LessonPlayer({ lesson, next }: { lesson: Lesson; next: Next }) {
 /** Think first: the learner answers before the step's explanation is shown. */
 function YourTurn({ prompt, onReveal }: { prompt: string; onReveal: () => void }) {
   return (
-    <div className="lesson-rise space-y-3 rounded-xl border-[1.5px] border-[var(--ink)] bg-[var(--kind-insight)] p-4">
-      <p className="font-mono text-[11px] font-semibold tracking-wider uppercase">Your turn</p>
+    <div className="lesson-rise space-y-3 rounded-xl border border-[var(--lx-line)] bg-[var(--lx-accent-soft)] p-4">
+      <p className="text-[11px] font-semibold tracking-wider text-[var(--lx-accent)] uppercase">
+        Your turn
+      </p>
       <StepText className="text-[15px]">{prompt}</StepText>
       <textarea
         aria-label="Your answer (not saved)"
         placeholder="Jot your answer, or say it out loud. Nothing is saved."
         rows={4}
-        className="w-full rounded-lg border-[1.5px] border-[var(--line-strong)] bg-[var(--card)] p-2 text-sm outline-none focus:border-[var(--ink)]"
+        className="w-full rounded-lg border border-[var(--lx-line-strong)] bg-[var(--lx-surface)] p-2 text-sm focus-visible:outline-2 focus-visible:outline-[var(--lx-accent)]"
       />
       <Button size="sm" variant="outline" onClick={onReveal}>
         <Eye /> Reveal the answer
@@ -413,13 +423,13 @@ function Completion({
   onReplay: () => void;
 }) {
   return (
-    <article className="paper-card lesson-rise flex flex-col gap-4 p-5">
+    <article className="lx-card lesson-rise flex flex-col gap-4 p-5">
       <div className="flex items-center gap-3">
-        <span className="lesson-stamp inline-block rounded-lg border-[2.5px] border-[var(--tone-good)] px-3 py-1 font-mono text-sm font-bold tracking-widest text-[var(--tone-good)] uppercase">
-          Lesson complete
+        <span className="lesson-rise inline-flex items-center gap-2 rounded-full bg-[var(--kind-technique)] px-3 py-1 text-sm font-semibold text-[var(--tone-good)]">
+          <CircleCheck className="size-4" aria-hidden="true" /> Lesson complete
         </span>
       </div>
-      <h2 className="font-mono text-lg font-semibold">Key takeaways</h2>
+      <h2 className="text-lg font-semibold tracking-tight">Key takeaways</h2>
       <ul className="space-y-2 text-sm">
         {lesson.takeaways.map((t, i) => (
           <li key={i} className="lesson-rise flex gap-2" style={{ animationDelay: `${i * 90}ms` }}>
@@ -433,7 +443,7 @@ function Completion({
           <a href="#quick-check">Take the quick check</a>
         </Button>
         {next && (
-          <Button asChild className="border-[1.5px] border-[var(--ink)]">
+          <Button asChild>
             <Link href={`/learn/${next.slug}`}>
               Next: {clipTitle(next.title)} <ArrowRight />
             </Link>

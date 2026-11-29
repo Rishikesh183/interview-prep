@@ -39,18 +39,18 @@ export function ReviewDeck({ sources }: { sources: ReviewSource[] }) {
       <header className="space-y-3">
         <Link
           href="/learn"
-          className="text-muted-foreground hover:text-foreground inline-flex items-center gap-1 font-mono text-xs"
+          className="text-muted-foreground hover:text-foreground inline-flex items-center gap-1 text-xs"
         >
           <ArrowLeft className="size-3" /> Course
         </Link>
-        <h1 className="font-mono text-3xl font-semibold tracking-tight">Review your misses</h1>
-        <p className="max-w-2xl text-[15px] text-[var(--ink-soft)]">
+        <h1 className="text-3xl font-bold tracking-tight">Review your misses</h1>
+        <p className="max-w-2xl text-[15px] text-[var(--lx-ink-soft)]">
           Every quick-check question you get wrong lands here. Get it right and it comes back after{" "}
           {REVIEW_INTERVALS_DAYS.join(", then ")} days; one more correct answer retires it. Get it
           wrong and it starts over.
         </p>
         {session && (
-          <p className="text-muted-foreground font-mono text-xs">
+          <p className="text-muted-foreground text-xs">
             {session.length} due now · {upcoming.length} scheduled later
             {answered > 0 && ` · ${right}/${answered} right this session`}
           </p>
@@ -60,15 +60,15 @@ export function ReviewDeck({ sources }: { sources: ReviewSource[] }) {
       {session === null ? (
         <p className="text-muted-foreground text-sm">Loading…</p>
       ) : session.length === 0 ? (
-        <div className="paper-card flex flex-col items-start gap-3 p-6">
-          <PartyPopper className="size-6 text-[var(--rust)]" />
-          <p className="font-mono text-lg font-semibold">Nothing due right now.</p>
-          <p className="text-sm text-[var(--ink-soft)]">
+        <div className="lx-card flex flex-col items-start gap-3 p-6">
+          <PartyPopper className="size-6 text-[var(--lx-accent)]" />
+          <p className="text-lg font-semibold">Nothing due right now.</p>
+          <p className="text-sm text-[var(--lx-ink-soft)]">
             {upcoming.length
               ? `${upcoming.length} question${upcoming.length === 1 ? "" : "s"} will come back on schedule.`
               : "Take a lesson's quick check; any misses will show up here."}
           </p>
-          <Link href="/learn" className="text-sm text-[var(--rust)] underline">
+          <Link href="/learn" className="text-sm text-[var(--lx-accent)] underline">
             Back to the course
           </Link>
         </div>
@@ -89,11 +89,11 @@ export function ReviewDeck({ sources }: { sources: ReviewSource[] }) {
                     void recordQuizAnswer(slug, index, oi === q.answer);
                   }}
                   footer={
-                    <p className="text-muted-foreground flex items-center gap-1 border-t border-[var(--line)] pt-2 font-mono text-[11px]">
+                    <p className="text-muted-foreground flex items-center gap-1 border-t border-[var(--lx-line)] pt-2 text-[11px]">
                       <CalendarClock className="size-3" /> from{" "}
                       <Link
                         href={`/learn/${slug}#quick-check`}
-                        className="text-[var(--rust)] underline"
+                        className="text-[var(--lx-accent)] underline"
                       >
                         {source.title}
                       </Link>

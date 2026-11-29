@@ -21,9 +21,9 @@ export function QuestionCard({
   footer?: ReactNode;
 }) {
   return (
-    <div className="paper-card-soft h-full space-y-3 p-4">
+    <div className="lx-card-soft h-full space-y-3 p-4">
       <p className="font-medium">
-        {label && <span className="text-muted-foreground mr-1 font-mono">{label}</span>}
+        {label && <span className="text-muted-foreground mr-1">{label}</span>}
         {q.q}
       </p>
       <div className="grid gap-2">
@@ -37,17 +37,17 @@ export function QuestionCard({
               disabled={choice !== null}
               onClick={() => onPick(oi)}
               className={cn(
-                "flex items-center gap-2 rounded-lg border-[1.5px] px-3 py-2 text-left text-sm transition-all",
+                "flex items-center gap-2 rounded-lg border px-3 py-2 text-left text-sm transition-all",
                 choice === null &&
-                  "border-[var(--line-strong)] bg-[var(--card)] hover:-translate-y-0.5 hover:border-[var(--ink)] hover:shadow-[3px_3px_0_var(--ink)]",
+                  "border-[var(--lx-line-strong)] bg-[var(--lx-surface)] hover:border-[var(--lx-accent)] hover:bg-[var(--lx-accent-soft)]",
                 choice !== null &&
                   isAnswer &&
                   "border-[var(--tone-good)] bg-[var(--kind-technique)]",
                 chosen && !isAnswer && "border-[var(--tone-bad)] bg-[var(--kind-problem)]",
-                choice !== null && !isAnswer && !chosen && "border-[var(--line)] opacity-60",
+                choice !== null && !isAnswer && !chosen && "border-[var(--lx-line)] opacity-60",
               )}
             >
-              <span className="flex size-5 shrink-0 items-center justify-center rounded-full border-[1.5px] border-current font-mono text-[10px]">
+              <span className="flex size-5 shrink-0 items-center justify-center rounded-full border border-current text-[10px]">
                 {choice !== null && isAnswer ? (
                   <Check className="size-3" />
                 ) : chosen ? (
@@ -62,7 +62,7 @@ export function QuestionCard({
         })}
       </div>
       {choice !== null && (
-        <p className="lesson-rise text-sm text-[var(--ink-soft)]">
+        <p className="lesson-rise text-sm text-[var(--lx-ink-soft)]">
           <b className={choice === q.answer ? "text-[var(--tone-good)]" : "text-[var(--tone-bad)]"}>
             {choice === q.answer ? "Correct. " : "Not quite. "}
           </b>

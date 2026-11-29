@@ -108,7 +108,7 @@ export function LessonDiagram({ diagram, frame, paused, replayKey, title }: Prop
           markerHeight="7"
           orient="auto-start-reverse"
         >
-          <path d="M0,0 L10,5 L0,10 z" style={{ fill: "var(--line-strong)" }} />
+          <path d="M0,0 L10,5 L0,10 z" style={{ fill: "var(--lx-line-strong)" }} />
         </marker>
       </defs>
 
@@ -128,7 +128,7 @@ export function LessonDiagram({ diagram, frame, paused, replayKey, title }: Prop
                 y2={end.y}
                 markerEnd={`url(#arrow-${tone ?? "idle"})`}
                 style={{
-                  stroke: tone ? TONE[tone] : "var(--line-strong)",
+                  stroke: tone ? TONE[tone] : "var(--lx-line-strong)",
                   strokeWidth: tone ? 2.5 : 1.75,
                   strokeDasharray: e.async ? "7 5" : undefined,
                   transition: "stroke 0.3s, stroke-width 0.3s",
@@ -162,7 +162,7 @@ export function LessonDiagram({ diagram, frame, paused, replayKey, title }: Prop
               <circle
                 key={`${fi}-${i}`}
                 r={5.5}
-                style={{ fill: TONE[f.tone], stroke: "var(--card)", strokeWidth: 1.5 }}
+                style={{ fill: TONE[f.tone], stroke: "var(--lx-surface)", strokeWidth: 1.5 }}
               >
                 <animateMotion
                   dur={`${dur.toFixed(2)}s`}
@@ -186,6 +186,7 @@ export function LessonDiagram({ diagram, frame, paused, replayKey, title }: Prop
           const status = frame.status[n.id];
           const badge = frame.badges[n.id];
           const down = status === "down";
+          const cat = def?.category ?? "infra";
           return (
             <g key={n.id} transform={`translate(${c.x - NODE_W / 2} ${c.y - NODE_H / 2})`}>
               <g className={frame.added.includes(n.id) ? "lesson-pop" : undefined}>
@@ -196,7 +197,7 @@ export function LessonDiagram({ diagram, frame, paused, replayKey, title }: Prop
                     y={-8}
                     width={NODE_W + 16}
                     height={NODE_H + 16}
-                    rx={18}
+                    rx={16}
                     style={{ fill: "var(--tone-bad)" }}
                   />
                 )}
@@ -209,51 +210,69 @@ export function LessonDiagram({ diagram, frame, paused, replayKey, title }: Prop
                     rx={17}
                     style={{
                       fill: "none",
-                      stroke: "var(--rust)",
+                      stroke: "var(--lx-accent)",
                       strokeWidth: 2,
-                      strokeDasharray: "6 4",
+                      strokeDasharray: "5 4",
                     }}
                   />
                 )}
                 <g opacity={down ? 0.45 : 1}>
+                  {/* soft lift under the card */}
                   <rect
-                    x={3.5}
-                    y={3.5}
+                    y={3}
                     width={NODE_W}
                     height={NODE_H}
-                    rx={12}
-                    style={{ fill: "var(--ink)" }}
+                    rx={10}
+                    style={{ fill: "var(--lx-ink)", opacity: 0.07 }}
                   />
                   <rect
                     width={NODE_W}
                     height={NODE_H}
-                    rx={12}
+                    rx={10}
                     style={{
-                      fill: `var(--tile-${def?.category ?? "infra"})`,
-                      stroke: "var(--ink)",
-                      strokeWidth: 1.5,
+                      fill: "var(--lx-surface)",
+                      stroke: `var(--edge-${cat})`,
+                      strokeOpacity: 0.55,
+                      strokeWidth: 1,
                     }}
+                  />
+                  {/* category accent bar */}
+                  <rect
+                    x={0.5}
+                    y={0.5}
+                    width={5}
+                    height={NODE_H - 1}
+                    rx={2.5}
+                    style={{ fill: `var(--edge-${cat})` }}
+                  />
+                  <rect
+                    x={11}
+                    y={(NODE_H - 24) / 2}
+                    width={24}
+                    height={24}
+                    rx={6}
+                    style={{ fill: `var(--tile-${cat})` }}
                   />
                   {Icon && (
                     <Icon
-                      x={11}
-                      y={(NODE_H - 22) / 2}
-                      width={22}
-                      height={22}
-                      strokeWidth={1.8}
-                      style={{ color: "var(--ink)" }}
+                      x={15}
+                      y={(NODE_H - 16) / 2}
+                      width={16}
+                      height={16}
+                      strokeWidth={1.9}
+                      style={{ color: `var(--edge-${cat})` }}
                       aria-hidden
                     />
                   )}
                   <text
                     x={42}
                     y={n.sub ? 25 : NODE_H / 2 + 4.5}
-                    style={{ fill: "var(--ink)", fontSize: 13, fontWeight: 650 }}
+                    style={{ fill: "var(--lx-ink)", fontSize: 13, fontWeight: 650 }}
                   >
                     {clip(n.label, 16)}
                   </text>
                   {n.sub && (
-                    <text x={42} y={41} style={{ fill: "var(--ink-soft)", fontSize: 10.5 }}>
+                    <text x={42} y={41} style={{ fill: "var(--lx-muted)", fontSize: 10.5 }}>
                       {clip(n.sub, 20)}
                     </text>
                   )}
@@ -311,13 +330,13 @@ function EdgeLabel({ text, at }: { text: string; at: Point }) {
         width={w}
         height={20}
         rx={10}
-        style={{ fill: "var(--card)", stroke: "var(--line-strong)", strokeWidth: 1 }}
+        style={{ fill: "var(--lx-surface)", stroke: "var(--lx-line-strong)", strokeWidth: 1 }}
       />
       <text
         x={w / 2}
         y={13.5}
         textAnchor="middle"
-        style={{ fill: "var(--ink-soft)", fontSize: 10, fontFamily: "var(--font-geist-mono)" }}
+        style={{ fill: "var(--lx-ink-soft)", fontSize: 10, fontFamily: "var(--font-geist-mono)" }}
       >
         {text}
       </text>
@@ -327,7 +346,7 @@ function EdgeLabel({ text, at }: { text: string; at: Point }) {
 
 function Badge({ text, tone, x, y }: { text: string; tone: Tone; x: number; y: number }) {
   const w = textWidth(text, 11);
-  const fill = tone === "normal" ? "var(--ink)" : TONE[tone];
+  const fill = tone === "normal" ? "var(--lx-ink)" : TONE[tone];
   return (
     <g transform={`translate(${x - w / 2} ${y - 12})`} className="lesson-fade">
       <rect width={w} height={22} rx={11} style={{ fill }} />
@@ -335,7 +354,7 @@ function Badge({ text, tone, x, y }: { text: string; tone: Tone; x: number; y: n
         x={w / 2}
         y={15}
         textAnchor="middle"
-        style={{ fill: "var(--card)", fontSize: 11, fontWeight: 650 }}
+        style={{ fill: "var(--lx-surface)", fontSize: 11, fontWeight: 650 }}
       >
         {text}
       </text>

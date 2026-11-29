@@ -3,7 +3,7 @@
 The Learn tab is a course. Every concept card (`content/concepts/<slug>.md`) sits in one module of
 `content/course.yaml`. A card that also has `content/lessons/<slug>.yaml` becomes an **interactive
 lesson**: a diagram you step through while requests (animated dots) move, things break and get
-fixed. Cards without a lesson still render as paper-styled reading cards.
+fixed. Cards without a lesson render as reading cards. Learn uses its own scoped "blueprint" theme (`.learn-theme` in `app/globals.css`: cool navy, cyan accent, grid diagram stage).
 
 Each lesson page has four parts:
 
@@ -31,7 +31,7 @@ stays on the previous step.
 
 | Phase | Scope | Status |
 | --- | --- | --- |
-| 1 | Engine, paper theme, course map, progress, quiz, interview corner; 4 pilot lessons (load balancing, caching, sharding, queues and streams) | done |
+| 1 | Engine, scoped Learn theme, course map, progress, quiz, interview corner; 4 pilot lessons (load balancing, caching, sharding, queues and streams) | done |
 | 2 | Convert the rest of module 01–02 (scalability basics, estimation, API design, CDN, cache stampede, indexing, search indexes) | done |
 | 3 | Modules 03–04 (data and consistency) | done |
 | 4 | Modules 05–07 (async, resilience, frontend) | done |

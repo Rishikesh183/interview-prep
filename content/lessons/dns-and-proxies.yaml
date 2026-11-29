@@ -1,0 +1,232 @@
+title: DNS and proxies
+hook: Before a single byte of your app loads, a name becomes an address and a proxy decides where to send you.
+minutes: 9
+learn:
+  - How a name is resolved, and why answers are cached
+  - DNS records and TTLs
+  - Steering users with DNS
+  - What a reverse proxy does in front of your servers
+  - Forward proxies, WAFs, and where things fail
+
+diagram:
+  nodes:
+    - { id: browser, type: web_client, label: Browser, x: 0, y: 1 }
+    - { id: resolver, type: dns, label: Resolver, sub: ISP or 1.1.1.1, x: 1, y: -0.2 }
+    - { id: ns, type: dns, label: Name servers, sub: shop.example, x: 2, y: -0.2 }
+    - { id: waf, type: waf, label: WAF, sub: filters attacks, x: 1, y: 1 }
+    - { id: proxy, type: load_balancer, label: Reverse proxy, sub: TLS · routing, x: 2, y: 1 }
+    - { id: app, type: service, label: App servers, sub: /api, x: 3, y: 0.4 }
+    - { id: static, type: object_storage, label: Static files, sub: /assets, x: 3, y: 1.6 }
+    - { id: regionb, type: load_balancer, label: Region B proxy, sub: Frankfurt, x: 2, y: 2.3 }
+  edges:
+    - { id: b-res, from: browser, to: resolver, label: where is shop.example? }
+    - { id: res-ns, from: resolver, to: ns }
+    - { id: b-proxy, from: browser, to: proxy, label: HTTPS, manual: true }
+    - { id: b-waf, from: browser, to: waf, label: HTTPS }
+    - { id: waf-proxy, from: waf, to: proxy }
+    - { id: proxy-app, from: proxy, to: app }
+    - { id: proxy-static, from: proxy, to: static }
+    - { id: b-regionb, from: browser, to: regionb, label: EU users, manual: true }
+
+steps:
+  - title: A name, not an address
+    kind: setup
+    body: >-
+      You type `shop.example`. Networks route by IP address, so the browser first asks a **DNS resolver**
+      (run by your ISP or a public service) for the address. Only then can it open a connection.
+    add: [browser, resolver]
+    flows:
+      - { edge: b-res, dots: 1 }
+    changes:
+      - "+ Browser asks a resolver for the address"
+
+  - title: Following the chain
+    kind: technique
+    body: >-
+      If the resolver has no cached answer, it asks a **root** server which servers handle `.example`, asks
+      those which **name servers** are authoritative for `shop.example`, and asks them for the record. The
+      answer comes back with a **TTL** saying how long it may be cached.
+    add: [ns]
+    badges:
+      ns: { text: "A 203.0.113.10 · TTL 300", tone: good }
+      resolver: "root → .example → shop.example"
+    flows:
+      - { edge: res-ns, dots: 2 }
+      - { edge: b-res, dots: 1, back: true, tone: good }
+    metrics:
+      - { label: cold lookup, value: ~50–100 ms }
+    changes:
+      - "+ Root → TLD → authoritative name servers"
+
+  - title: Caching makes it fast, and slow to change
+    kind: insight
+    body: >-
+      Resolvers, operating systems and browsers all cache the answer for its TTL, so most lookups take
+      about a millisecond. The flip side: when you change a record, people keep the old address until their
+      cached copies expire, sometimes longer. Lower the TTL a day **before** a planned migration.
+    badges:
+      resolver: { text: "cached · 0 ms", tone: good }
+    flows:
+      - { edge: b-res, dots: 2, tone: good }
+    changes:
+      - "# Short TTL: fast changes, more lookups"
+      - "# Long TTL: fewer lookups, slow changes"
+
+  - title: Records you will use
+    kind: technique
+    body: >-
+      **A/AAAA** map a name to IPv4/IPv6 addresses. **CNAME** makes one name an alias of another, such as
+      `www` pointing to a CDN's hostname. **MX** names mail servers, and **TXT** holds verification and
+      email-security data. Several A records for one name give simple, crude load spreading.
+    badges:
+      ns: "www CNAME shop.cdn.example"
+    flows:
+      - { edge: res-ns, dots: 1 }
+    changes:
+      - "# A/AAAA · CNAME · MX · TXT"
+
+  - title: DNS can steer traffic
+    kind: technique
+    body: >-
+      Managed DNS can answer differently per user: **latency or geo routing** returns the nearest region,
+      **weighted** records send 10% to a new stack, and **health checks** stop returning addresses that are
+      down. It is coarse (cached for the TTL) but works across the whole internet.
+    add: [regionb, b-regionb]
+    badges:
+      ns: { text: "EU users → Frankfurt", tone: good }
+    flows:
+      - { edge: b-regionb, dots: 2 }
+    changes:
+      - "+ Geo / latency / weighted answers with health checks"
+
+  - title: A reverse proxy at the front door
+    kind: technique
+    body: >-
+      The address points at a **reverse proxy** (Nginx, Envoy, a cloud load balancer), not at an app server.
+      It **terminates TLS**, routes `/api` to app servers and `/assets` to static storage, compresses and
+      caches responses, enforces limits, and keeps the real servers private.
+    remove: [regionb]
+    add: [proxy, app, static, b-proxy]
+    badges:
+      proxy: { text: "TLS ends here · routes by path", tone: good }
+    flows:
+      - { edge: b-proxy, dots: 3 }
+      - { edge: proxy-app, dots: 2 }
+      - { edge: proxy-static, dots: 2 }
+    changes:
+      - "+ Reverse proxy: TLS, routing, caching, limits"
+      - "= Origin servers never exposed"
+
+  - title: Forward or reverse?
+    kind: insight
+    body: >-
+      A **forward proxy** works for **clients**: a company routes employees' outbound traffic through one to
+      filter and log it. A **reverse proxy** works for **servers**: the outside world talks to it instead of
+      your machines. Load balancers, API gateways and CDNs are all specialised reverse proxies.
+    status: { proxy: focus }
+    flows:
+      - { edge: b-proxy, dots: 2 }
+    changes:
+      - "# Forward: acts for clients · Reverse: acts for servers"
+
+  - title: Filter attacks at the edge
+    kind: technique
+    body: >-
+      A **web application firewall** in front inspects requests and blocks known attack patterns (SQL
+      injection, malicious payloads), abusive bots and floods from single IPs, before they cost your app
+      anything. Rules need tuning to avoid blocking real users.
+    remove: [b-proxy]
+    add: [waf]
+    status: {}
+    badges:
+      waf: { text: "blocked 1,204 bad requests", tone: good }
+    flows:
+      - { edge: b-waf, dots: 3 }
+      - { edge: waf-proxy, dots: 2, tone: good }
+      - { edge: proxy-app, dots: 2 }
+    changes:
+      - "+ WAF before the proxy"
+
+  - title: Every hop can fail
+    kind: tradeoff
+    body: >-
+      Each proxy adds a little latency and is one more thing that can break, so run them redundantly
+      across zones. Use the load balancer's health checks for fast failover (seconds) and DNS for
+      region-level steering (minutes, because of caching).
+    status: { proxy: hot }
+    badges:
+      proxy: { text: "run 2+ per zone", tone: warn }
+    flows:
+      - { edge: b-waf, dots: 2 }
+      - { edge: waf-proxy, dots: 2 }
+    changes:
+      - "# LB failover: seconds · DNS failover: minutes"
+
+  - title: Recap
+    kind: recap
+    body: >-
+      DNS turns names into addresses through a cached chain of servers, and can steer users by location and
+      health. A reverse proxy at the front terminates TLS, routes, caches and protects the origin; a WAF
+      filters attacks; and every hop needs redundancy.
+    status: {}
+    flows:
+      - { edge: b-res, dots: 1 }
+      - { edge: b-waf, dots: 2 }
+      - { edge: waf-proxy, dots: 2 }
+      - { edge: proxy-app, dots: 1 }
+      - { edge: proxy-static, dots: 1 }
+    changes:
+      - "= Name → address → edge → the right server"
+
+takeaways:
+  - "DNS resolves **root → TLD → authoritative**, and answers are **cached for the TTL**."
+  - Lower TTLs **before** migrations; changes spread only as caches expire.
+  - DNS can steer by **geo, latency, weight and health**, but coarsely.
+  - A **reverse proxy** terminates TLS, routes by path, caches and hides the origin.
+  - "**Forward** proxies act for clients; a **WAF** filters attacks; make every hop redundant."
+
+quiz:
+  - q: You change a DNS record but some users still reach the old server for an hour. Why?
+    options:
+      - DNS is broken
+      - Resolvers and clients cached the old answer for its TTL
+      - The new server is down
+      - HTTPS caches addresses
+    answer: 1
+    why: Cached answers stay in use until they expire, so plan TTLs before migrations.
+  - q: Which component terminates TLS and routes /api and /assets to different backends?
+    options: [A forward proxy, A reverse proxy, The DNS resolver, The browser]
+    answer: 1
+    why: A reverse proxy sits in front of your servers and handles TLS and path-based routing.
+  - q: Why is DNS-based failover slower than load-balancer failover?
+    options:
+      - DNS servers are slow
+      - Clients keep cached answers until the TTL expires
+      - Load balancers use UDP
+      - DNS cannot do health checks
+    answer: 1
+    why: Even after DNS stops returning a dead address, cached copies keep sending traffic there for a while.
+
+interview:
+  ask:
+    - Where are users, and how many regions?
+    - Do we need path-based routing or TLS termination at the edge?
+    - How quickly must traffic move away from a failed region?
+  say:
+    - "Route 53 latency routing sends users to the nearest region with health checks and a 60 second TTL."
+    - "An L7 load balancer terminates TLS and routes /api to the app tier and /assets to the CDN origin."
+    - "A WAF sits in front to block injection attempts and abusive bots."
+  followUps:
+    - q: What happens between typing a URL and the first byte?
+      a: DNS lookup (often cached), TCP handshake, TLS handshake, the HTTP request through the edge (WAF, proxy or CDN) to an app server, and the response streamed back.
+    - q: Where would you terminate TLS?
+      a: At the edge proxy or load balancer, so certificates are managed in one place and the proxy can route by path; re-encrypt to backends if the internal network is not trusted.
+    - q: How do you move a domain to new servers safely?
+      a: Lower the TTL well in advance, run old and new in parallel, switch the record, watch traffic drain from the old servers, then raise the TTL again.
+  redFlags:
+    - Expecting DNS changes to take effect instantly.
+    - Exposing app servers directly to the internet.
+    - A single proxy instance with no redundancy.
+  numbers:
+    - Cold DNS lookups take tens of ms; cached ones about 1 ms.
+    - Typical TTLs range from 60 s (dynamic) to hours or days (static).

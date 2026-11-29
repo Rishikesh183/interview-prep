@@ -7,7 +7,9 @@ modules:
     concepts:
       - scalability-basics
       - back-of-envelope-estimation
+      - dns-and-proxies
       - api-design-rest-grpc
+      - auth-and-sessions
       - load-balancing
       - cdn
 
@@ -64,6 +66,8 @@ modules:
       - backpressure-load-shedding
       - fault-tolerance-retries
       - observability
+      - deployment-strategies
+      - multi-region
 
   - id: frontend
     title: Frontend system design
@@ -72,3 +76,9 @@ modules:
       - frontend-state-and-contracts
       - frontend-performance
       - frontend-recovery-and-offline
+
+  - id: mock
+    title: Mock interviews
+    blurb: Put it all together. A full design interview, stage by stage, with your turn to answer first.
+    concepts:
+      - mock-interview-news-feed

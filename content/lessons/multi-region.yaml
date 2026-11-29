@@ -1,0 +1,274 @@
+title: Multi-region
+hook: Serve users from nearby and survive losing a whole region, without letting the regions disagree.
+minutes: 10
+learn:
+  - Why one region limits latency and availability
+  - Active-passive standby regions
+  - Routing users to the nearest healthy region
+  - Where writes go in active-active designs
+  - Capacity, failover drills and lost writes
+
+diagram:
+  nodes:
+    - { id: u1, type: mobile_client, label: Users · India, x: 0, y: 0 }
+    - { id: u2, type: web_client, label: Users · Europe, x: 0, y: 2 }
+    - { id: dns, type: dns, label: Global DNS, sub: latency routing, x: 1, y: 1 }
+    - { id: r1, type: service, label: Mumbai region, sub: app + cache, x: 2, y: 0 }
+    - { id: r2, type: service, label: Frankfurt region, sub: app + cache, x: 2, y: 2 }
+    - { id: db1, type: sql_db, label: Mumbai DB, x: 3, y: 0 }
+    - { id: db2, type: sql_db, label: Frankfurt DB, x: 3, y: 2 }
+  edges:
+    - { id: u1-r1, from: u1, to: r1, manual: true }
+    - { id: u2-r1, from: u2, to: r1, label: ~150 ms away, manual: true }
+    - { id: u1-dns, from: u1, to: dns }
+    - { id: u2-dns, from: u2, to: dns }
+    - { id: dns-r1, from: dns, to: r1 }
+    - { id: dns-r2, from: dns, to: r2 }
+    - { id: r1-db1, from: r1, to: db1 }
+    - { id: r2-db2, from: r2, to: db2 }
+    - { id: db1-db2, from: db1, to: db2, label: async replication, async: true }
+    - { id: r2-db1, from: r2, to: db1, label: write to home region, manual: true }
+
+steps:
+  - title: Everything in one region
+    kind: setup
+    body: >-
+      The whole product runs in Mumbai. Indian users get fast responses; European users pay a round trip of
+      about 150 ms on every request. And if the Mumbai region has a bad day, the product is down for
+      everyone.
+    add: [u1, u2, r1, db1, u1-r1, u2-r1]
+    flows:
+      - { edge: u1-r1, dots: 2 }
+      - { edge: u2-r1, dots: 2, speed: slow, tone: warn }
+      - { edge: r1-db1, dots: 2 }
+    metrics:
+      - { label: India p50, value: 40 ms, tone: good }
+      - { label: Europe p50, value: 420 ms, tone: warn }
+    changes:
+      - "# One region: one latency, one failure domain"
+
+  - title: The region goes down
+    kind: problem
+    body: >-
+      A regional outage (power, network, a bad config push) takes Mumbai offline. Redundancy across zones
+      inside the region does not help when the region itself fails. Every user, everywhere, gets errors.
+    status: { r1: down, db1: down }
+    badges:
+      r1: { text: region outage, tone: bad }
+    flows:
+      - { edge: u1-r1, dots: 2, tone: bad }
+      - { edge: u2-r1, dots: 2, tone: bad }
+    changes:
+      - "! Zone redundancy can't survive a regional failure"
+
+  - title: A standby region
+    kind: technique
+    body: >-
+      **Active-passive**: run a second region (Frankfurt) with the database replicated asynchronously and
+      enough infrastructure ready to take traffic. If Mumbai fails, promote Frankfurt's database and send
+      users there. Simple to reason about, but failover takes minutes and a standby that is never used tends
+      to be broken when you need it, so test it regularly.
+    add: [r2, db2]
+    status: {}
+    badges:
+      r2: { text: standby, tone: warn }
+      db2: "replica of Mumbai"
+    flows:
+      - { edge: u1-r1, dots: 2 }
+      - { edge: r1-db1, dots: 2 }
+      - { edge: db1-db2, dots: 1, speed: slow }
+    changes:
+      - "+ Standby region with an async replica"
+      - "# Failover in minutes; must be drilled"
+
+  - title: Send users to the nearest healthy region
+    kind: technique
+    body: >-
+      Put **global routing** in front: latency-based DNS (or anycast) answers each user with the closest
+      region, and health checks stop sending anyone to a region that is failing. Now both regions can serve
+      traffic: **active-active**.
+    remove: [u1-r1, u2-r1]
+    add: [dns]
+    badges:
+      dns: { text: "India → Mumbai · Europe → Frankfurt", tone: good }
+      r2: { text: active, tone: good }
+    flows:
+      - { edge: u1-dns, dots: 1 }
+      - { edge: u2-dns, dots: 1 }
+      - { edge: dns-r1, dots: 2 }
+      - { edge: dns-r2, dots: 2 }
+    metrics:
+      - { label: Europe p50, value: 60 ms, tone: good }
+    changes:
+      - "+ Latency-based routing with health checks"
+
+  - title: Reads stay local
+    kind: insight
+    body: >-
+      Each region reads from its own copy of the data, so reads are fast everywhere. Replication is
+      asynchronous, so a region may be a second or so behind for data written elsewhere, which is fine for
+      most reads, such as browsing and feeds.
+    badges:
+      db2: { text: "lag ~800 ms", tone: warn }
+    flows:
+      - { edge: r1-db1, dots: 2 }
+      - { edge: r2-db2, dots: 2 }
+      - { edge: db1-db2, dots: 1 }
+    changes:
+      - "= Local reads, slightly stale for remote writes"
+
+  - title: But where do writes go?
+    kind: problem
+    body: >-
+      If both regions accept writes to the same record at the same time, they conflict: two different
+      shipping addresses, two "last" seats sold. Waiting for the other region on every write adds 150 ms and
+      couples their availability. You need a rule for where each write happens.
+    status: { db1: hot, db2: hot }
+    badges:
+      db1: { text: "address = A", tone: bad }
+      db2: { text: "address = B", tone: bad }
+    flows:
+      - { edge: r1-db1, dots: 2, tone: warn }
+      - { edge: r2-db2, dots: 2, tone: warn }
+    changes:
+      - "! Concurrent writes in two regions conflict"
+
+  - title: Give each record a home region
+    kind: technique
+    body: >-
+      Assign every user (or tenant, or account) a **home region**, usually where they signed up. Their
+      writes always go to the home region's database and replicate elsewhere for reads and recovery. An
+      Indian user travelling in Europe reads locally but their writes are forwarded to Mumbai. Data that
+      truly needs global consistency (usernames, inventory) can use a globally consistent store and pay the
+      latency.
+    add: [r2-db1]
+    status: {}
+    badges:
+      r2-db1: { text: "user 42 home = Mumbai", tone: good }
+    flows:
+      - { edge: dns-r2, dots: 1 }
+      - { edge: r2-db1, dots: 2 }
+      - { edge: db1-db2, dots: 1 }
+    changes:
+      - "+ One home region per user for writes"
+      - "# Multi-leader with conflict resolution is the other option"
+
+  - title: "Case: the failover drill"
+    kind: case
+    body: >-
+      Mumbai fails during a drill. DNS health checks shift Indian users to Frankfurt within a minute or two,
+      Frankfurt takes over Mumbai's home users, and writes that had not yet replicated are **lost** (that is
+      your RPO). Frankfurt also suddenly carries double traffic, so each region must normally run at no more
+      than about half to 60% of capacity.
+    remove: [r2-db1]
+    status: { r1: down, db1: down, r2: hot }
+    badges:
+      r2: { text: "all users · 95% busy", tone: warn }
+      db2: { text: "promoted · last 2 s lost", tone: warn }
+    flows:
+      - { edge: u1-dns, dots: 2 }
+      - { edge: u2-dns, dots: 2 }
+      - { edge: dns-r2, dots: 4, speed: fast }
+      - { edge: r2-db2, dots: 3 }
+    metrics:
+      - { label: RTO, value: ~2 min, tone: warn }
+      - { label: RPO, value: ~2 s, tone: warn }
+    changes:
+      - "~ Traffic and home users move to Frankfurt"
+      - "! Unreplicated writes are lost"
+      - "# Keep each region ≤ ~50–60% busy"
+
+  - title: The cost of more regions
+    kind: tradeoff
+    body: >-
+      Every region is a full copy of the stack to pay for, deploy and monitor. Data residency laws may
+      require some data to stay in one country. Use multiple regions when latency or availability targets
+      demand it, and start with active-passive if active-active's write rules are not worth it yet.
+    status: {}
+    flows:
+      - { edge: dns-r1, dots: 1 }
+      - { edge: dns-r2, dots: 1 }
+    changes:
+      - "# Cost · residency · operational complexity"
+
+  - title: Recap
+    kind: recap
+    body: >-
+      One region is one latency and one failure domain. Add a standby (active-passive) or serve from several
+      regions (active-active) behind latency-based routing, keep reads local, give each record a home region
+      for writes, size for losing a region, and drill failover.
+    flows:
+      - { edge: u1-dns, dots: 1 }
+      - { edge: u2-dns, dots: 1 }
+      - { edge: dns-r1, dots: 2 }
+      - { edge: dns-r2, dots: 2 }
+      - { edge: r1-db1, dots: 1 }
+      - { edge: r2-db2, dots: 1 }
+      - { edge: db1-db2, dots: 1 }
+    changes:
+      - "= Nearby for everyone, up through a regional outage"
+
+takeaways:
+  - One region means **one latency** for everyone and **one failure domain**.
+  - "**Active-passive**: async replica + standby, minutes to fail over; drill it."
+  - "**Active-active** behind latency routing: **reads local**, writes need a rule."
+  - Give each record a **home region** for writes; use global consistency only where needed.
+  - Run each region at **≤ ~50–60%**; async replication means a small **RPO** on failover.
+
+quiz:
+  - q: Why doesn't spreading servers across zones protect against a regional outage?
+    options:
+      - Zones are slower
+      - All the zones are inside the failed region
+      - Zones don't support databases
+      - It does protect against it
+    answer: 1
+    why: Availability zones are isolated within a region; a region-wide failure takes them all down.
+  - q: In active-active, how do you avoid two regions writing conflicting values for the same user?
+    options:
+      - Write to both and hope
+      - Route each user's writes to their home region
+      - Disable writes
+      - Use a CDN
+    answer: 1
+    why: A single home region per record makes it the only writer, so no conflicts arise.
+  - q: Two active regions each run at 80% of capacity. What happens if one fails?
+    options:
+      - Nothing
+      - The survivor needs 160% capacity and overloads
+      - Traffic halves
+      - DNS absorbs the load
+    answer: 1
+    why: All traffic moves to one region, so each must normally run at about half capacity or less.
+  - q: With asynchronous cross-region replication, what is lost when a region fails suddenly?
+    options:
+      - Nothing
+      - Writes that had not yet replicated
+      - All data in the failed region permanently
+      - Only cached reads
+    answer: 1
+    why: Async replication confirms before copying, so the last moments of writes may be missing.
+
+interview:
+  ask:
+    - Where are users, and what latency do they need?
+    - What recovery time (RTO) and data-loss window (RPO) are acceptable?
+    - Are there data residency requirements?
+  say:
+    - "Two active regions behind latency-based DNS; each user has a home region that owns their writes."
+    - "Replication is async, so our RPO is a couple of seconds; usernames and inventory use a globally consistent store."
+    - "Each region runs under 50% at peak so the other can absorb a full failover, and we drill it quarterly."
+  followUps:
+    - q: What happens to a user who moves countries?
+      a: Their reads are served locally immediately; their home region can be migrated in the background (copy, then switch the home pointer), after which writes go to the new region.
+    - q: How do you route a request to the user's home region?
+      a: The nearest region authenticates the request, looks up the user's home in a small globally replicated directory, and forwards writes there.
+    - q: Active-passive or active-active?
+      a: Active-passive is simpler and enough when users are mostly in one area and minutes of failover are acceptable. Active-active wins when users are global and latency matters, at the cost of write-routing rules.
+  redFlags:
+    - Claiming multi-region with synchronous writes everywhere and no latency cost.
+    - Running regions near full capacity.
+    - A standby region that has never been failed over.
+  numbers:
+    - Cross-region round trips are about 60–200 ms.
+    - Each region at ≤ 1/N of total plus headroom for N regions to survive one loss.

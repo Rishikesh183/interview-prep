@@ -104,6 +104,13 @@ export const LessonStepSchema = z.strictObject({
   changes: z.array(z.string().min(1)).default([]),
   /** The one sentence to remember from this step. */
   tip: z.string().optional(),
+  /** Interview stage label for mock interviews, e.g. "Stage 2 · Estimation · ~5 min". */
+  stage: z.string().min(1).optional(),
+  /**
+   * A question the learner answers before the step is revealed. Until they reveal it, the
+   * narration is hidden and the diagram stays on the previous step.
+   */
+  yourTurn: z.string().min(1).optional(),
 });
 export type LessonStep = z.infer<typeof LessonStepSchema>;
 
@@ -168,3 +175,20 @@ export const LessonProgressSchema = z.object({
   updatedAt: z.number(),
 });
 export type LessonProgress = z.infer<typeof LessonProgressSchema>;
+
+/**
+ * A quick-check question the learner got wrong, scheduled for review (Dexie `quizReviews`).
+ * Each correct review pushes it further out; enough correct reviews in a row retire it.
+ */
+export const QuizReviewSchema = z.object({
+  /** `${slug}#${index}` */
+  id: z.string(),
+  slug: z.string(),
+  index: z.number().int().min(0),
+  /** Correct reviews in a row since the last miss. */
+  streak: z.number().int().min(0),
+  dueAt: z.number(),
+  missedAt: z.number(),
+  updatedAt: z.number(),
+});
+export type QuizReview = z.infer<typeof QuizReviewSchema>;

@@ -4,6 +4,7 @@ import {
   ArrowLeft,
   ArrowRight,
   Check,
+  Eye,
   Lightbulb,
   Maximize2,
   Pause,
@@ -61,10 +62,16 @@ export function LessonPlayer({ lesson, next }: { lesson: Lesson; next: Next }) {
   const [replayKey, setReplayKey] = useState(0);
   const [speaking, setSpeaking] = useState(false);
   const [resumeDismissed, setResumeDismissed] = useState(false);
+  /** Steps whose "your turn" question has been answered and revealed. */
+  const [revealed, setRevealed] = useState<number[]>([]);
   const stage = useRef<HTMLDivElement>(null);
 
   const step = lesson.steps[index];
-  const frame = frames[index];
+  // Until a "your turn" step is revealed, keep showing the previous diagram and numbers.
+  const hidden = !!step.yourTurn && !revealed.includes(index) && !finished;
+  const frame = hidden ? frames[Math.max(0, index - 1)] : frames[index];
+  const metrics = hidden ? (lesson.steps[index - 1]?.metrics ?? []) : step.metrics;
+  const reveal = useCallback(() => setRevealed((r) => [...r, index]), [index]);
   const resumeAt =
     progress && !progress.completedAt && progress.step > 0 && !resumeDismissed && index === 0
       ? progress.step
@@ -95,9 +102,10 @@ export function LessonPlayer({ lesson, next }: { lesson: Lesson; next: Next }) {
   }, [lesson.slug, total, stopSpeaking]);
 
   const forward = useCallback(() => {
-    if (index < total - 1) go(index + 1);
+    if (hidden) reveal();
+    else if (index < total - 1) go(index + 1);
     else finish();
-  }, [index, total, go, finish]);
+  }, [hidden, reveal, index, total, go, finish]);
 
   const fullscreen = () => {
     const el = stage.current;
@@ -109,7 +117,8 @@ export function LessonPlayer({ lesson, next }: { lesson: Lesson; next: Next }) {
   const speak = () => {
     if (!("speechSynthesis" in window)) return;
     if (speaking) return stopSpeaking();
-    const u = new SpeechSynthesisUtterance(`${step.title}. ${plainText(step.body)}`);
+    const text = hidden && step.yourTurn ? step.yourTurn : step.body;
+    const u = new SpeechSynthesisUtterance(`${step.title}. ${plainText(text)}`);
     u.onend = () => setSpeaking(false);
     window.speechSynthesis.cancel();
     window.speechSynthesis.speak(u);
@@ -204,7 +213,7 @@ export function LessonPlayer({ lesson, next }: { lesson: Lesson; next: Next }) {
         >
           <div className="flex flex-wrap items-center gap-2 border-b-[1.5px] border-[var(--ink)] px-3 py-2">
             <div className="flex min-h-7 flex-1 flex-wrap gap-1.5">
-              {step.metrics.map((m) => (
+              {metrics.map((m) => (
                 <span
                   key={m.label}
                   className={cn(
@@ -295,44 +304,55 @@ export function LessonPlayer({ lesson, next }: { lesson: Lesson; next: Next }) {
                 </Button>
               </span>
             </div>
+            {step.stage && (
+              <p className="-mb-2 font-mono text-[11px] font-semibold tracking-wider text-[var(--rust)] uppercase">
+                {step.stage}
+              </p>
+            )}
             <h2 className="font-mono text-xl leading-tight font-semibold tracking-tight">
               {step.title}
             </h2>
-            <StepText className="text-[15px] text-[var(--ink-soft)]">{step.body}</StepText>
+            {hidden && step.yourTurn ? (
+              <YourTurn prompt={step.yourTurn} onReveal={reveal} />
+            ) : (
+              <>
+                <StepText className="text-[15px] text-[var(--ink-soft)]">{step.body}</StepText>
 
-            {step.tip && (
-              <div className="flex gap-2 rounded-xl border-[1.5px] border-dashed border-[var(--rust)] bg-[var(--sheet)] p-3 text-sm">
-                <Lightbulb className="mt-0.5 size-4 shrink-0 text-[var(--rust)]" />
-                <span>{step.tip}</span>
-              </div>
-            )}
+                {step.tip && (
+                  <div className="flex gap-2 rounded-xl border-[1.5px] border-dashed border-[var(--rust)] bg-[var(--sheet)] p-3 text-sm">
+                    <Lightbulb className="mt-0.5 size-4 shrink-0 text-[var(--rust)]" />
+                    <span>{step.tip}</span>
+                  </div>
+                )}
 
-            {step.changes.length > 0 && (
-              <div>
-                <h3 className="text-muted-foreground mb-1.5 font-mono text-[11px] font-semibold tracking-wider uppercase">
-                  What changed
-                </h3>
-                <ul className="space-y-1 font-mono text-[12.5px]">
-                  {step.changes.map((line, i) => {
-                    const { mark, text } = parseChange(line);
-                    return (
-                      <li
-                        key={i}
-                        className="lesson-rise flex gap-2"
-                        style={{ animationDelay: `${120 + i * 90}ms` }}
-                      >
-                        <span
-                          className="w-3 shrink-0 font-bold"
-                          style={{ color: MARK[mark].color }}
-                        >
-                          {MARK[mark].sign}
-                        </span>
-                        <span>{text}</span>
-                      </li>
-                    );
-                  })}
-                </ul>
-              </div>
+                {step.changes.length > 0 && (
+                  <div>
+                    <h3 className="text-muted-foreground mb-1.5 font-mono text-[11px] font-semibold tracking-wider uppercase">
+                      What changed
+                    </h3>
+                    <ul className="space-y-1 font-mono text-[12.5px]">
+                      {step.changes.map((line, i) => {
+                        const { mark, text } = parseChange(line);
+                        return (
+                          <li
+                            key={i}
+                            className="lesson-rise flex gap-2"
+                            style={{ animationDelay: `${120 + i * 90}ms` }}
+                          >
+                            <span
+                              className="w-3 shrink-0 font-bold"
+                              style={{ color: MARK[mark].color }}
+                            >
+                              {MARK[mark].sign}
+                            </span>
+                            <span>{text}</span>
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  </div>
+                )}
+              </>
             )}
 
             <div className="mt-auto flex items-center justify-between gap-2 pt-2">
@@ -340,7 +360,11 @@ export function LessonPlayer({ lesson, next }: { lesson: Lesson; next: Next }) {
                 <ArrowLeft /> Back
               </Button>
               <Button onClick={forward} className="border-[1.5px] border-[var(--ink)]">
-                {index === total - 1 ? (
+                {hidden ? (
+                  <>
+                    Reveal answer <Eye />
+                  </>
+                ) : index === total - 1 ? (
                   <>
                     Finish lesson <Check />
                   </>
@@ -355,6 +379,25 @@ export function LessonPlayer({ lesson, next }: { lesson: Lesson; next: Next }) {
         )}
       </div>
     </section>
+  );
+}
+
+/** Think first: the learner answers before the step's explanation is shown. */
+function YourTurn({ prompt, onReveal }: { prompt: string; onReveal: () => void }) {
+  return (
+    <div className="lesson-rise space-y-3 rounded-xl border-[1.5px] border-[var(--ink)] bg-[var(--kind-insight)] p-4">
+      <p className="font-mono text-[11px] font-semibold tracking-wider uppercase">Your turn</p>
+      <StepText className="text-[15px]">{prompt}</StepText>
+      <textarea
+        aria-label="Your answer (not saved)"
+        placeholder="Jot your answer, or say it out loud. Nothing is saved."
+        rows={4}
+        className="w-full rounded-lg border-[1.5px] border-[var(--line-strong)] bg-[var(--card)] p-2 text-sm outline-none focus:border-[var(--ink)]"
+      />
+      <Button size="sm" variant="outline" onClick={onReveal}>
+        <Eye /> Reveal the answer
+      </Button>
+    </div>
   );
 }
 

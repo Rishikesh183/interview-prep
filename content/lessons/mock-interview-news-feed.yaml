@@ -1,0 +1,283 @@
+title: "Mock interview: a news feed"
+hook: A full 45-minute interview, stage by stage. Answer each question yourself before you reveal the model answer.
+minutes: 45
+learn:
+  - How a real interview is paced, stage by stage
+  - Turning requirements into numbers that drive the design
+  - Choosing push, pull or hybrid fan-out out loud
+  - Deep dives on celebrities, hydration and failures
+  - Wrapping up with bottlenecks and next steps
+
+diagram:
+  nodes:
+    - { id: client, type: mobile_client, label: Mobile app, x: 0, y: 1 }
+    - { id: gw, type: api_gateway, label: API gateway, sub: auth · rate limits, x: 1, y: 1 }
+    - { id: post, type: service, label: Post service, x: 2, y: 0 }
+    - { id: postsdb, type: sql_db, label: Posts DB, sub: by author + id, x: 3, y: 0 }
+    - { id: stream, type: event_stream, label: Post events, x: 2, y: 1 }
+    - { id: fan, type: worker, label: Fan-out workers, x: 3, y: 1 }
+    - { id: feed, type: service, label: Feed service, sub: merge · hydrate, x: 2, y: 2.2 }
+    - { id: tl, type: cache, label: Timelines, sub: Redis lists, x: 3, y: 2.2 }
+  edges:
+    - { id: c-gw, from: client, to: gw }
+    - { id: gw-post, from: gw, to: post, label: POST /v1/posts }
+    - { id: post-db, from: post, to: postsdb }
+    - { id: post-stream, from: post, to: stream, label: outbox → event, async: true }
+    - { id: stream-fan, from: stream, to: fan, async: true }
+    - { id: fan-tl, from: fan, to: tl, label: push ids }
+    - { id: gw-feed, from: gw, to: feed, label: GET /v1/feed }
+    - { id: feed-tl, from: feed, to: tl }
+    - { id: feed-db, from: feed, to: postsdb, label: hydrate, manual: true }
+
+steps:
+  - title: Clarify before you draw
+    kind: setup
+    stage: "Stage 1 of 6 · Requirements · ~5 min"
+    yourTurn: >-
+      The interviewer says: **"Design the news feed for a social app."** What do you ask, and what do you
+      write down, before drawing anything?
+    body: >-
+      Pin down scope out loud. **Functional**: users post text and images, follow others, and see a home
+      feed of followees' posts, newest first (ranking as a stretch). **Non-functional**: 300M daily users,
+      feed loads under 500 ms at p99, highly available, and a new post may take a few seconds to appear
+      (eventual consistency is fine). **Out of scope**: ads, direct messages, search.
+    add: [client]
+    badges:
+      client: "300M DAU · p99 < 500 ms"
+    changes:
+      - "+ Functional: post, follow, home feed"
+      - "+ Non-functional: scale, latency, availability, freshness"
+      - "# Out of scope: ads, DMs, search"
+    tip: Say what you are not building. It protects your time for the interesting parts.
+
+  - title: Turn it into numbers
+    kind: insight
+    stage: "Stage 2 of 6 · Estimation · ~5 min"
+    yourTurn: >-
+      300M daily users each open the feed about **10 times a day**, and **10%** of them post once a day.
+      Each user has about **200 followers**. Estimate feed reads, post writes and fan-out work per second.
+    body: >-
+      **Reads**: 3B feed loads a day ÷ ~100k s ≈ **30k/s**, about **100k/s at peak**. **Writes**: 30M posts a
+      day ≈ **350/s**, about 1k/s at peak. **Fan-out** if pushed: 1k posts/s × 200 followers ≈ **200k
+      timeline inserts/s** at peak. **Storage**: 30M posts × ~1 KB ≈ 30 GB a day of text (images go to
+      object storage behind a CDN). Reads dwarf writes 100:1, so optimise the read path.
+    flows:
+      - { edge: c-gw, dots: 4, speed: fast }
+    metrics:
+      - { label: feed reads, value: ~100k/s peak, tone: warn }
+      - { label: posts, value: ~1k/s peak }
+      - { label: fan-out, value: ~200k/s, tone: warn }
+    add: [gw]
+    changes:
+      - "= Read-heavy (100:1): make feed reads cheap"
+      - "# Fan-out ≈ posts × followers"
+
+  - title: Define the contract
+    kind: technique
+    stage: "Stage 3 of 6 · API · ~5 min"
+    yourTurn: >-
+      Which two or three endpoints matter most? How does the feed paginate while new posts keep arriving?
+    body: >-
+      `POST /v1/posts` (text, media ids) with an **Idempotency-Key** so mobile retries cannot double-post.
+      `GET /v1/feed?cursor=…&limit=20` returns post ids hydrated into posts plus `nextCursor`; a **cursor**
+      keeps scrolling stable as new posts arrive. `POST /v1/follows/{userId}` to follow. Images upload
+      directly to object storage with presigned URLs.
+    badges:
+      gw: { text: "JWT auth · rate limits", tone: good }
+    flows:
+      - { edge: c-gw, dots: 2 }
+    changes:
+      - "+ POST /v1/posts (idempotent)"
+      - "+ GET /v1/feed with a cursor"
+      - "+ POST /v1/follows/{id}"
+
+  - title: The write path
+    kind: technique
+    stage: "Stage 4 of 6 · High-level design · ~12 min"
+    yourTurn: >-
+      Sketch what happens when someone posts. Where is the post stored, and how do other parts of the system
+      find out about it reliably?
+    body: >-
+      The post service stores the post in the **posts DB** (indexed by author and id) and, in the same
+      transaction, an **outbox** row. A relay publishes `PostCreated` to an event stream. Nothing downstream
+      can miss a post, and the API answers quickly.
+    add: [post, postsdb, stream]
+    flows:
+      - { edge: gw-post, dots: 2 }
+      - { edge: post-db, dots: 2 }
+      - { edge: post-stream, dots: 2 }
+    changes:
+      - "+ Posts DB is the source of truth"
+      - "+ Outbox → PostCreated event"
+
+  - title: The read path
+    kind: tradeoff
+    stage: "Stage 4 of 6 · High-level design"
+    yourTurn: >-
+      With 100k feed reads a second, do you **precompute** each user's feed when posts are written, or
+      **build** it when the feed is opened? Commit to one and say why.
+    body: >-
+      Reads are 100× writes, so **fan-out on write**: workers consume `PostCreated`, read the author's
+      followers in batches, and push the post id into each follower's **timeline** (a capped Redis list).
+      The feed service reads one list per request and hydrates the posts: one cheap read, well inside 500 ms.
+    add: [fan, tl, feed]
+    flows:
+      - { edge: stream-fan, dots: 2 }
+      - { edge: fan-tl, dots: 4, speed: fast }
+      - { edge: gw-feed, dots: 3 }
+      - { edge: feed-tl, dots: 3, tone: good }
+    badges:
+      tl: { text: "capped at 800 ids", tone: good }
+    changes:
+      - "+ Fan-out on write into per-user timelines"
+      - "= Feed read = 1 list + hydration"
+
+  - title: "Deep dive: the celebrity"
+    kind: case
+    stage: "Stage 5 of 6 · Deep dives · ~12 min"
+    yourTurn: >-
+      The interviewer asks: **"A user with 30 million followers posts. What happens, and what do you change?"**
+    body: >-
+      One post means 30M inserts; workers fall minutes behind and **everyone's** feeds go stale. Switch to
+      **hybrid fan-out**: authors above ~100k followers are not pushed. Their recent posts stay in the posts
+      DB by author, and the feed service merges them in at read time, deduping by post id. Most users follow
+      only a handful of such accounts, so the merge is small.
+    status: { fan: hot }
+    add: [feed-db]
+    badges:
+      fan: { text: "30M inserts for 1 post", tone: bad }
+      feed: { text: "+ pull celebrity posts", tone: good }
+    flows:
+      - { edge: fan-tl, dots: 5, speed: fast, tone: bad }
+      - { edge: feed-db, dots: 2, tone: good }
+    changes:
+      - "! Push breaks on huge follower counts"
+      - "+ Hybrid: pull for > 100k followers"
+
+  - title: "Deep dive: hydration and ranking"
+    kind: technique
+    stage: "Stage 5 of 6 · Deep dives"
+    body: >-
+      Timelines hold ids only. The feed service fetches post bodies (mostly from a post cache), **filters**
+      deleted posts and blocked authors using current state, and returns 20 with a cursor. If the interviewer
+      wants **ranking**, take a few hundred candidates from the timeline and celebrity merge, score them with
+      a model (recency, affinity, engagement), and page through a snapshot of that ranked list.
+    status: {}
+    badges:
+      feed: { text: "filter · hydrate · (rank)", tone: good }
+    flows:
+      - { edge: feed-tl, dots: 2 }
+      - { edge: feed-db, dots: 2 }
+    changes:
+      - "+ Hydrate from cache; re-check visibility"
+      - "# Ranking: candidates → score → snapshot cursor"
+
+  - title: "Deep dive: when things fail"
+    kind: case
+    stage: "Stage 5 of 6 · Deep dives"
+    yourTurn: >-
+      What fails first under load or during an outage, and what does the user see in each case?
+    body: >-
+      **Fan-out workers lag**: feeds are a little stale but the app works; alert on event age. **A worker
+      crashes mid-batch**: it resumes from a checkpoint, and a unique `(user, post)` key makes replays harmless.
+      **Timeline cache lost**: rebuild a user's timeline on demand from follows and recent posts.
+      **Posts DB primary fails**: replicas take over; writes pause briefly and clients retry idempotently.
+    status: { tl: hot }
+    badges:
+      tl: { text: "node lost → rebuild on read", tone: warn }
+      fan: "resume from checkpoint"
+    flows:
+      - { edge: feed-tl, dots: 1, tone: warn }
+      - { edge: feed-db, dots: 2 }
+      - { edge: stream-fan, dots: 2 }
+    changes:
+      - "= Degrades to stale, never to down"
+
+  - title: Wrap up
+    kind: solution
+    stage: "Stage 6 of 6 · Wrap-up · ~5 min"
+    yourTurn: >-
+      You have two minutes. Summarise the design and name the bottlenecks and what you would do next.
+    body: >-
+      "Posts are stored once with an outbox event. Normal authors fan out on write into capped Redis
+      timelines; celebrities are merged at read time. Feed reads are one list plus hydration, well under
+      500 ms. **Bottlenecks**: fan-out throughput at peak, timeline memory, and hot posts in the post cache.
+      **Next**: ranking, multi-region with home regions, and monitoring fan-out lag as a freshness SLO."
+    status: {}
+    flows:
+      - { edge: c-gw, dots: 2 }
+      - { edge: gw-post, dots: 1 }
+      - { edge: post-stream, dots: 1 }
+      - { edge: stream-fan, dots: 1 }
+      - { edge: fan-tl, dots: 2 }
+      - { edge: gw-feed, dots: 2 }
+      - { edge: feed-tl, dots: 2, tone: good }
+    changes:
+      - "= Summary · bottlenecks · next steps"
+
+  - title: How did you do?
+    kind: recap
+    body: >-
+      Score yourself on what interviewers look for: **scoped** the problem, **estimated** and used the
+      numbers, defined a clean **API**, drew both **read and write paths**, chose fan-out **with a reason**,
+      handled **celebrities and failures**, and **summarised** with trade-offs. Repeat this mock in a week
+      without peeking.
+    flows:
+      - { edge: gw-feed, dots: 2 }
+      - { edge: feed-tl, dots: 2, tone: good }
+      - { edge: feed-db, dots: 1 }
+    changes:
+      - "# Scope · numbers · API · paths · trade-offs · failures · summary"
+
+takeaways:
+  - Spend about **5 minutes on requirements** and say what is out of scope.
+  - Let the **numbers** pick the design (100:1 reads → precompute feeds).
+  - Keep the API small, with **idempotent writes** and **cursor** pagination.
+  - Choose **push, pull or hybrid** out loud, with the celebrity case in mind.
+  - Finish with **bottlenecks and next steps**, not a list of boxes.
+
+quiz:
+  - q: You have 45 minutes. Roughly how long should requirements take?
+    options: [Under a minute, About 5 minutes, About 20 minutes, As long as it takes]
+    answer: 1
+    why: Enough to agree on scope and targets, while leaving time for design and deep dives.
+  - q: Feed reads are 100× post writes. What does that suggest?
+    options:
+      - Build every feed at read time
+      - Precompute feeds on write (with a special case for huge accounts)
+      - Cache nothing
+      - Shard by timestamp
+    answer: 1
+    why: Pay the cost once on write so the very frequent reads are cheap; celebrities go hybrid.
+  - q: Which is the strongest way to finish an interview?
+    options:
+      - Redraw the diagram
+      - Summarise the design, name bottlenecks and propose next steps
+      - Ask if you passed
+      - List every technology you know
+    answer: 1
+    why: It shows you understand the design's limits and how it would evolve.
+
+interview:
+  ask:
+    - Which feed features are in scope (ranking, media, ads)?
+    - How many users, how often do they read and post, and how many followers do they have?
+    - How fresh must the feed be, and what latency is required?
+    - Is the system global?
+  say:
+    - "Reads are about 100k/s and writes about 1k/s at peak, so I'll precompute feeds."
+    - "Normal authors fan out on write; accounts over 100k followers are merged at read time."
+    - "The main bottleneck is fan-out throughput at peak; I'd watch fan-out lag as a freshness SLO."
+  followUps:
+    - q: How would you add ranking?
+      a: Gather a few hundred candidates from the timeline and celebrity merge, score them with features (recency, affinity, engagement) in a ranking service, and paginate a snapshot so pages stay stable.
+    - q: How would you go multi-region?
+      a: Give each user a home region for writes, replicate posts and follows asynchronously, and run fan-out in each region for its local readers.
+    - q: How do you handle a post being deleted after it was fanned out?
+      a: Timelines store ids only; hydration checks current state and filters it out. Optionally clean timelines lazily.
+  redFlags:
+    - Drawing boxes before agreeing on scope and numbers.
+    - Pure fan-out on write with no plan for celebrities.
+    - Ending without trade-offs, bottlenecks or next steps.
+  numbers:
+    - "Time budget: 5 requirements · 5 estimates · 5 API · ~12 design · ~12 deep dives · 5 wrap-up."

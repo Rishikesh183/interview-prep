@@ -1,0 +1,221 @@
+title: Authentication and sessions
+hook: Prove who someone is once, carry that proof safely on every request, and check what they may touch.
+minutes: 10
+learn:
+  - Storing passwords safely
+  - Server-side sessions versus signed tokens
+  - Short-lived access tokens and refresh tokens
+  - Signing in with another provider (OAuth / OpenID Connect)
+  - Authorization on every resource, and where to keep tokens
+
+diagram:
+  nodes:
+    - { id: user, type: web_client, label: Browser, x: 0, y: 1 }
+    - { id: gw, type: api_gateway, label: API gateway, sub: verifies tokens, x: 1, y: 1 }
+    - { id: auth, type: auth_service, label: Auth service, sub: sign-in · tokens, x: 1, y: 2.3 }
+    - { id: sessions, type: cache, label: Session store, sub: Redis, x: 2, y: 2.3 }
+    - { id: orders, type: service, label: Orders service, x: 2, y: 1 }
+    - { id: db, type: sql_db, label: Orders DB, x: 3, y: 1 }
+    - { id: idp, type: external_service, label: Google sign-in, sub: OpenID Connect, x: 0, y: 2.3 }
+  edges:
+    - { id: user-auth, from: user, to: auth, label: POST /login, manual: true }
+    - { id: auth-sessions, from: auth, to: sessions }
+    - { id: user-gw, from: user, to: gw, label: "Authorization: Bearer …" }
+    - { id: gw-orders, from: gw, to: orders }
+    - { id: orders-db, from: orders, to: db }
+    - { id: gw-auth, from: gw, to: auth, label: signing keys, async: true }
+    - { id: idp-auth, from: idp, to: auth, label: ID token }
+
+steps:
+  - title: Sign in once
+    kind: setup
+    body: >-
+      A user signs in with email and password. **Authentication** answers "who are you?"; afterwards every
+      request must carry proof of that answer, because HTTP itself remembers nothing between requests.
+    add: [user, auth, user-auth]
+    flows:
+      - { edge: user-auth, dots: 2 }
+    changes:
+      - "+ Login endpoint on an auth service"
+
+  - title: Never store the password
+    kind: technique
+    body: >-
+      Store only a **slow, salted hash** of the password (Argon2, bcrypt or scrypt). The salt makes each
+      hash unique, and slowness makes guessing billions of passwords impractical if the table leaks. Limit
+      login attempts per account and per IP to stop credential stuffing, and offer a second factor.
+    badges:
+      auth: { text: "argon2id(salt, password)", tone: good }
+    flows:
+      - { edge: user-auth, dots: 1 }
+    changes:
+      - "+ Slow salted hashes, attempt limits, 2FA"
+    tip: Fast hashes like SHA-256 are the wrong tool for passwords; speed helps the attacker.
+
+  - title: Server-side sessions
+    kind: technique
+    body: >-
+      After login, create a random **session id**, store the session (user id, expiry) in a fast store, and
+      send the id in a cookie marked **HttpOnly** (scripts cannot read it), **Secure** (HTTPS only) and
+      **SameSite**. Every request looks the session up. Signing out, or out everywhere, is just deleting it.
+    add: [sessions]
+    badges:
+      sessions: { text: "sess_9f… → user 42", tone: good }
+    flows:
+      - { edge: user-auth, dots: 1 }
+      - { edge: auth-sessions, dots: 2 }
+    changes:
+      - "+ Opaque session id in an HttpOnly cookie"
+      - "= Easy to revoke"
+
+  - title: Signed tokens
+    kind: technique
+    body: >-
+      With many services, a lookup per request adds up. A **JWT** is a token containing the user id and
+      claims, **signed** by the auth service. The gateway verifies the signature with the auth service's
+      public key, with no database call, and passes the identity on to the services behind it.
+    add: [gw, orders, db, gw-auth]
+    remove: [user-auth]
+    badges:
+      gw: { text: "signature ✓ · user 42", tone: good }
+    flows:
+      - { edge: user-gw, dots: 3 }
+      - { edge: gw-orders, dots: 2 }
+      - { edge: orders-db, dots: 1 }
+      - { edge: gw-auth, dots: 1, speed: slow }
+    changes:
+      - "+ Stateless verification at the gateway"
+
+  - title: "Case: a stolen token"
+    kind: case
+    body: >-
+      A token leaks. Because it is verified without a lookup, it works until it **expires**, and you cannot
+      easily cancel it. So keep **access tokens short-lived** (5–15 minutes) and issue a **refresh token**,
+      stored server-side, to get new ones. Revoking the refresh token ends the session within minutes.
+    status: { gw: hot }
+    badges:
+      gw: { text: "stolen token still valid", tone: bad }
+      auth: { text: "access 15 min · refresh revocable", tone: good }
+    flows:
+      - { edge: user-gw, dots: 2, tone: bad }
+      - { edge: auth-sessions, dots: 1 }
+    changes:
+      - "! JWTs can't be revoked before expiry"
+      - "+ Short access tokens + server-side refresh tokens"
+
+  - title: Sign in with another provider
+    kind: technique
+    body: >-
+      "Sign in with Google" uses **OpenID Connect**, built on **OAuth 2.0**. The user authenticates with the
+      provider, which sends your auth service a signed **ID token** saying who they are. Your service then
+      issues its own session or tokens. OAuth on its own is about granting an app scoped access, not about
+      identity.
+    add: [idp]
+    status: {}
+    badges:
+      idp: "ID token: sub=1093…, email"
+    flows:
+      - { edge: idp-auth, dots: 2 }
+      - { edge: auth-sessions, dots: 1 }
+    changes:
+      - "+ OIDC login; your app still issues its own session"
+
+  - title: "Case: whose order is this?"
+    kind: case
+    body: >-
+      A signed-in user changes the URL from `/orders/1042` to `/orders/1043` and sees someone else's order.
+      The gateway only checked that they were **authenticated**. **Authorization** must happen where the
+      data is: the orders service checks that the order belongs to the caller, on every request.
+    status: { orders: hot }
+    badges:
+      orders: { text: "order 1043 belongs to user 77", tone: bad }
+    flows:
+      - { edge: gw-orders, dots: 2, tone: bad }
+      - { edge: orders-db, dots: 1 }
+    changes:
+      - "! Authenticated ≠ authorized"
+      - "+ Ownership check in the service, per resource"
+
+  - title: Where do tokens live in the browser?
+    kind: tradeoff
+    body: >-
+      Tokens in `localStorage` are easy to use but any injected script (XSS) can steal them. **HttpOnly
+      cookies** hide them from scripts but are sent automatically, so they need **CSRF** protection
+      (SameSite cookies, anti-CSRF tokens). Most web apps prefer HttpOnly cookies plus SameSite.
+    status: {}
+    badges:
+      user: "HttpOnly + Secure + SameSite=Lax"
+    flows:
+      - { edge: user-gw, dots: 2 }
+    changes:
+      - "# localStorage: XSS risk · cookies: CSRF risk"
+
+  - title: Recap
+    kind: recap
+    body: >-
+      Hash passwords slowly and limit attempts. Use sessions for easy revocation or short-lived signed tokens
+      with revocable refresh tokens for scale. Delegate login with OpenID Connect if useful, and always check
+      authorization on the resource itself.
+    flows:
+      - { edge: user-gw, dots: 2, tone: good }
+      - { edge: gw-orders, dots: 2 }
+      - { edge: orders-db, dots: 1 }
+      - { edge: idp-auth, dots: 1 }
+    changes:
+      - "= Who you are, proven safely; what you may do, checked every time"
+
+takeaways:
+  - Store passwords as **slow, salted hashes**; limit login attempts.
+  - "**Sessions**: opaque id in an HttpOnly cookie, easy to revoke."
+  - "**JWTs** verify without lookups; keep them **short-lived** with revocable **refresh tokens**."
+  - "**OpenID Connect** for sign-in with other providers; OAuth alone is delegated access."
+  - "**Authorization** on every resource in the service; prefer HttpOnly cookies with CSRF protection."
+
+quiz:
+  - q: Why use a slow hash like bcrypt or Argon2 for passwords?
+    options:
+      - To save storage
+      - To make guessing passwords from a leaked table very expensive
+      - Because fast hashes collide
+      - So passwords can be decrypted later
+    answer: 1
+    why: Each guess costs real time, so brute-forcing a leaked hash table becomes impractical.
+  - q: A JWT is stolen. What limits the damage most?
+    options:
+      - A longer expiry
+      - A short access-token lifetime with revocable refresh tokens
+      - Storing it in localStorage
+      - Using HTTP instead of HTTPS
+    answer: 1
+    why: The stolen token expires quickly, and revoking the refresh token stops new ones being issued.
+  - q: A user can read other users' orders by changing the id in the URL. What is missing?
+    options: [Authentication, An ownership check in the orders service, A WAF, HTTPS]
+    answer: 1
+    why: They are authenticated; the service failed to authorize access to that specific resource.
+  - q: Which choice protects a session cookie from being read by injected JavaScript?
+    options: [Secure, HttpOnly, SameSite, A long expiry]
+    answer: 1
+    why: HttpOnly cookies are invisible to document.cookie and scripts.
+
+interview:
+  ask:
+    - Web, mobile, or third-party clients?
+    - Do we need "sign out everywhere" or instant revocation?
+    - Social login or enterprise single sign-on?
+  say:
+    - "The auth service issues 15-minute JWT access tokens and revocable refresh tokens; the gateway verifies signatures without a lookup."
+    - "Passwords are Argon2id-hashed, with per-account and per-IP attempt limits."
+    - "Every service checks ownership or role on the resource, not just that a token exists."
+  followUps:
+    - q: How do you sign a user out of every device?
+      a: Delete all their sessions or revoke all their refresh tokens; existing access tokens expire within minutes. For immediate effect, keep a short denylist of token ids checked at the gateway.
+    - q: What if the auth service is down?
+      a: Token verification still works at the gateway because it only needs the public key, so signed-in users carry on; new logins and refreshes fail until it recovers, which is why it runs redundantly.
+    - q: Sessions or JWTs?
+      a: Sessions for a single web app where easy revocation matters; JWTs when many services must verify identity cheaply. Many systems combine them, with a session at the edge and internal tokens.
+  redFlags:
+    - Plain or fast-hashed passwords.
+    - Long-lived JWTs with no way to revoke.
+    - Authorization only in the UI or gateway.
+  numbers:
+    - Access tokens usually live 5–15 minutes; refresh tokens days to weeks.

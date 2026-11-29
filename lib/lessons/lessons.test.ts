@@ -111,6 +111,13 @@ describe("course content", () => {
     }
   });
 
+  it("mock interviews are staged and ask the learner first", () => {
+    const mock = lessons.find((l) => l.slug === "mock-interview-news-feed")!;
+    expect(mock.steps.filter((s) => s.stage).length).toBeGreaterThanOrEqual(6);
+    expect(mock.steps.filter((s) => s.yourTurn).length).toBeGreaterThanOrEqual(5);
+    expect(course.modules.find((m) => m.id === "mock")?.concepts).toContain(mock.slug);
+  });
+
   it("every topic in the course is an interactive lesson", () => {
     const have = new Set(lessons.map((l) => l.slug));
     for (const slug of courseOrder(course)) expect(have.has(slug), slug).toBe(true);

@@ -1,0 +1,241 @@
+title: Deployment strategies
+hook: Ship every day without taking the site down, and undo a bad release in seconds.
+minutes: 9
+learn:
+  - Rolling deployments and mixed versions
+  - Blue-green switches and instant rollback
+  - Canary releases judged by metrics
+  - Feature flags that separate deploy from release
+  - Expand-and-contract schema changes
+
+diagram:
+  nodes:
+    - { id: users, type: web_client, label: Users, x: 0, y: 1 }
+    - { id: lb, type: load_balancer, label: Load balancer, x: 1, y: 1 }
+    - { id: s1, type: service, label: Server 1, sub: v1, x: 2, y: 0 }
+    - { id: s2, type: service, label: Server 2, sub: v1, x: 2, y: 1 }
+    - { id: s3, type: service, label: Server 3, sub: v1, x: 2, y: 2 }
+    - { id: green, type: service, label: Green fleet, sub: v2, x: 3, y: 1 }
+    - { id: mon, type: monitoring, label: Metrics, sub: errors · latency, x: 1, y: 2.3 }
+    - { id: flags, type: service, label: Flag service, sub: who sees what, x: 0, y: 2.3 }
+    - { id: db, type: sql_db, label: Database, sub: shared schema, x: 3, y: 2.3 }
+  edges:
+    - { id: u-lb, from: users, to: lb }
+    - { id: lb-s1, from: lb, to: s1 }
+    - { id: lb-s2, from: lb, to: s2 }
+    - { id: lb-s3, from: lb, to: s3 }
+    - { id: lb-green, from: lb, to: green, manual: true }
+    - { id: lb-mon, from: lb, to: mon, label: per-version metrics, async: true, manual: true }
+    - { id: flags-lb, from: flags, to: lb, label: flag rules, async: true, manual: true }
+    - { id: s3-db, from: s3, to: db, manual: true }
+    - { id: green-db, from: green, to: db, manual: true }
+
+steps:
+  - title: Version 1 is live
+    kind: setup
+    body: >-
+      Three servers run v1 behind a load balancer. Version 2 is ready. Stopping everything, deploying and
+      starting again would mean downtime, and if v2 is broken, everyone sees it at once.
+    add: [users, lb, s1, s2, s3]
+    flows:
+      - { edge: u-lb, dots: 3 }
+      - { edge: lb-s1, dots: 1 }
+      - { edge: lb-s2, dots: 1 }
+      - { edge: lb-s3, dots: 1 }
+    changes:
+      - "+ 3 servers on v1"
+
+  - title: Rolling deployment
+    kind: technique
+    body: >-
+      Replace servers a few at a time: drain one from the load balancer, deploy v2, wait for health checks,
+      put it back, move to the next. No downtime and no extra machines. But for a while **v1 and v2 serve
+      traffic together**, so they must be compatible with each other's data, APIs and events.
+    badges:
+      s1: { text: v2, tone: good }
+      s2: { text: "deploying…", tone: warn }
+      s3: v1
+    flows:
+      - { edge: u-lb, dots: 3 }
+      - { edge: lb-s1, dots: 1 }
+      - { edge: lb-s3, dots: 1 }
+    changes:
+      - "~ One server at a time"
+      - "! Mixed versions during the rollout"
+
+  - title: "Case: the bad release"
+    kind: case
+    body: >-
+      v2 has a bug that only shows under real traffic. The rolling deploy happily continues, and within ten
+      minutes every server runs it. Rolling back means another full rollout, while errors pile up.
+    status: { s1: hot, s2: hot, s3: hot }
+    badges:
+      s1: { text: "v2 · 5% errors", tone: bad }
+      s2: { text: "v2 · 5% errors", tone: bad }
+      s3: { text: "v2 · 5% errors", tone: bad }
+    flows:
+      - { edge: lb-s1, dots: 2, tone: bad }
+      - { edge: lb-s2, dots: 2, tone: bad }
+      - { edge: lb-s3, dots: 2, tone: bad }
+    metrics:
+      - { label: errors, value: 5%, tone: bad }
+    changes:
+      - "! Bugs reach 100% of users before anyone notices"
+
+  - title: Blue-green
+    kind: technique
+    body: >-
+      Build a complete **green** environment running v2 next to the live **blue** one, test it, then switch
+      the load balancer to green in one step. If anything looks wrong, switch back instantly; blue is still
+      running. The cost is double capacity during the switch.
+    add: [green, lb-green]
+    status: {}
+    badges:
+      green: { text: "v2 · all traffic", tone: good }
+      s2: blue · idle (rollback ready)
+    flows:
+      - { edge: u-lb, dots: 3 }
+      - { edge: lb-green, dots: 3, tone: good }
+    changes:
+      - "+ Parallel green environment"
+      - "= Rollback is a switch, not a redeploy"
+
+  - title: Canary releases
+    kind: technique
+    body: >-
+      Instead of switching everyone, send **5%** of traffic to v2 and compare its error rate and latency
+      with v1's. If v2 is healthy after, say, 15 minutes, widen to 25%, 50%, 100%. If it regresses, the
+      system rolls back automatically, and only a few users ever saw the bug.
+    add: [mon, lb-mon]
+    badges:
+      green: { text: "v2 · 5% of traffic", tone: warn }
+      mon: { text: "v2 errors 0.1% vs v1 0.1% ✓", tone: good }
+    flows:
+      - { edge: lb-s1, dots: 3 }
+      - { edge: lb-s2, dots: 3 }
+      - { edge: lb-green, dots: 1 }
+      - { edge: lb-mon, dots: 1 }
+    changes:
+      - "+ Gradual traffic shift judged by metrics"
+      - "+ Automatic rollback on regression"
+
+  - title: Deploy is not release
+    kind: technique
+    body: >-
+      **Feature flags** let code ship turned off. Turn the feature on for staff, then 1% of users, then
+      everyone, without a deploy, and turn it off instantly if it misbehaves. Deploying (moving code) and
+      releasing (exposing behaviour) become separate decisions.
+    add: [flags, flags-lb]
+    badges:
+      flags: { text: "new checkout: 1% of users", tone: good }
+    flows:
+      - { edge: flags-lb, dots: 1, speed: slow }
+      - { edge: u-lb, dots: 2 }
+    changes:
+      - "+ Flags: gradual exposure and a kill switch"
+
+  - title: "Case: renaming a column"
+    kind: case
+    body: >-
+      v2 renames `address` to `shipping_address`. During the rollout, v1 servers still read `address` and
+      break; a rollback after the migration breaks v2. Use **expand and contract**: add the new column, write
+      both, backfill, switch reads, and only drop the old column once no running version uses it.
+    add: [db, s3-db, green-db]
+    status: { db: focus }
+    badges:
+      db: { text: "expand → backfill → contract", tone: good }
+      s3: "v1 reads address"
+      green: "v2 reads shipping_address"
+    flows:
+      - { edge: s3-db, dots: 1 }
+      - { edge: green-db, dots: 1 }
+    changes:
+      - "! Destructive schema changes break mixed versions"
+      - "+ Expand-and-contract migrations"
+
+  - title: Every strategy has a cost
+    kind: tradeoff
+    body: >-
+      Blue-green needs spare capacity; canaries need trustworthy metrics and enough traffic to judge; flags
+      left in the code become hidden branches; and long-lived connections such as WebSockets must be drained
+      gently. Whatever you choose, old and new versions overlap, so compatibility is non-negotiable.
+    status: {}
+    flows:
+      - { edge: lb-green, dots: 1 }
+      - { edge: lb-mon, dots: 1 }
+    changes:
+      - "# Capacity · metrics · flag debt · compatibility"
+
+  - title: Recap
+    kind: recap
+    body: >-
+      Roll out gradually, keep versions compatible, and make rollback cheap: blue-green for instant switches,
+      canaries judged by metrics with automatic rollback, feature flags to separate deploy from release, and
+      expand-and-contract for schema changes.
+    flows:
+      - { edge: u-lb, dots: 2 }
+      - { edge: lb-s1, dots: 1 }
+      - { edge: lb-green, dots: 1, tone: good }
+      - { edge: lb-mon, dots: 1 }
+    changes:
+      - "= Ship often, break little, undo fast"
+
+takeaways:
+  - "**Rolling**: no downtime, but **mixed versions** must be compatible."
+  - "**Blue-green**: switch all traffic at once; **rollback is a switch**."
+  - "**Canary**: small traffic share judged by metrics, with **automatic rollback**."
+  - "**Feature flags** separate deploying from releasing and act as kill switches."
+  - Schema changes use **expand and contract**.
+
+quiz:
+  - q: Which strategy lets you roll back instantly by flipping traffic back to the old environment?
+    options: [Rolling, Blue-green, Recreate, Manual hotfix]
+    answer: 1
+    why: The old (blue) environment keeps running, so switching back is immediate.
+  - q: What decides whether a canary release continues?
+    options:
+      - How long it has been running only
+      - Comparing its error rate and latency with the current version
+      - The size of the release
+      - Developer confidence
+    answer: 1
+    why: Canaries are judged by metrics against the baseline, ideally automatically.
+  - q: You need to rename a column without breaking servers during a rollout. What do you do?
+    options:
+      - Rename it in one migration
+      - Add the new column, write both, backfill, switch reads, then drop the old one
+      - Stop all servers first
+      - Keep both forever
+    answer: 1
+    why: Expand and contract keeps every step compatible with whichever versions are running.
+  - q: What is the main benefit of feature flags?
+    options:
+      - Faster builds
+      - Turning features on or off for some users without a deploy
+      - Smaller bundles
+      - Fewer tests
+    answer: 1
+    why: Release becomes a configuration change, gradual and reversible.
+
+interview:
+  ask:
+    - How often do we deploy, and how risky are changes?
+    - Is there enough traffic to judge a canary quickly?
+    - Are there database migrations or long-lived connections?
+  say:
+    - "Deploys canary to 5% for 15 minutes, compare error rate and p99 with the baseline, and roll back automatically on regression."
+    - "Risky features ship behind flags and ramp from staff to 1% to 100%."
+    - "Schema changes are expand-and-contract, so either version can run against the database."
+  followUps:
+    - q: How do you roll back a release that already migrated the database?
+      a: With expand-and-contract the old version still works against the expanded schema, so rollback is just redeploying it; the contract step only happens after the new version is proven.
+    - q: How do you deploy a WebSocket server without dropping everyone?
+      a: Drain it. Stop accepting new connections, ask clients to reconnect with jitter over a few minutes, then replace it.
+    - q: How do you canary a change to a background worker?
+      a: Route a small share of jobs (by key or queue partition) to the new version and compare failure rates and processing time.
+  redFlags:
+    - Deploying to all servers at once with no rollback plan.
+    - Destructive schema changes in the same release as the code that needs them.
+    - Canaries with no metrics to judge them.
+  numbers:
+    - Common canary steps are 1–5% → 25% → 50% → 100%.

@@ -1,0 +1,259 @@
+title: Sharding
+hook: When one database cannot hold the writes or the bytes, split the rows across many.
+minutes: 9
+learn:
+  - When replicas stop helping and sharding starts
+  - Choosing a partition key
+  - Range versus hash partitioning
+  - Why adding a shard with "mod N" hurts, and the fix
+  - Hot keys and cross-shard queries
+
+diagram:
+  nodes:
+    - { id: app, type: service, label: App servers, x: 0, y: 1.5 }
+    - { id: router, type: service, label: Shard router, sub: key → shard, x: 1, y: 1.5 }
+    - { id: big, type: sql_db, label: One big database, sub: 6 TB, x: 2, y: 1.5 }
+    - { id: s1, type: sql_db, label: Shard A, x: 3, y: 0 }
+    - { id: s2, type: sql_db, label: Shard B, x: 3, y: 1 }
+    - { id: s3, type: sql_db, label: Shard C, x: 3, y: 2 }
+    - { id: s4, type: sql_db, label: Shard D, sub: new, x: 3, y: 3 }
+  edges:
+    - { id: app-big, from: app, to: big, manual: true }
+    - { id: app-r, from: app, to: router }
+    - { id: r-s1, from: router, to: s1 }
+    - { id: r-s2, from: router, to: s2 }
+    - { id: r-s3, from: router, to: s3 }
+    - { id: r-s4, from: router, to: s4 }
+
+steps:
+  - title: One database holds everything
+    kind: setup
+    body: >-
+      A social app keeps users, posts and likes in one database. It has replicas for reads and it
+      has served the company well, but the dataset has reached 6 TB and grows 20 GB a day.
+    add: [app, big, app-big]
+    flows:
+      - { edge: app-big, dots: 3 }
+    metrics:
+      - { label: data, value: 6 TB }
+      - { label: writes, value: 25k/s, tone: warn }
+    changes:
+      - "+ One primary database (plus read replicas)"
+
+  - title: Writes outgrow one machine
+    kind: problem
+    body: >-
+      Read replicas copy every write, so they add read capacity but **not write capacity**. The
+      primary's disk, memory and write throughput all have a ceiling, and backups and schema
+      changes now take hours. To scale writes you have to split the data itself.
+    status: { big: hot }
+    badges: { big: { text: write limit ~20k/s, tone: bad } }
+    flows:
+      - { edge: app-big, dots: 5, speed: fast, tone: warn }
+    changes:
+      - "! Replicas scale reads, not writes"
+      - "! Index no longer fits in memory"
+    tip: Shard last. Try caching, replicas, archiving and a bigger box first, because sharding is hard to undo.
+
+  - title: Split rows by a key
+    kind: technique
+    body: >-
+      **Sharding** splits one table across several databases. Each row lives on exactly one shard,
+      chosen by its **partition key**, here `user_id`. A router (a proxy, or a library inside the
+      app) maps a key to its shard. Each shard is smaller, faster and takes only its share of the
+      writes.
+    remove: [big]
+    add: [router, s1, s2, s3]
+    flows:
+      - { edge: app-r, dots: 4, speed: fast }
+      - { edge: r-s1, dots: 1 }
+      - { edge: r-s2, dots: 1 }
+      - { edge: r-s3, dots: 1 }
+    badges:
+      s1: 2 TB · 8k writes/s
+      s2: 2 TB · 8k writes/s
+      s3: 2 TB · 8k writes/s
+    changes:
+      - "+ Three shards, each with a third of the users"
+      - "+ Router: shard = f(user_id)"
+      - "= Write capacity × 3"
+    tip: Pick the key that most queries filter by, so a request touches one shard.
+
+  - title: Range partitioning
+    kind: technique
+    body: >-
+      One way to split: give each shard a **range** of keys. Range queries stay on one shard and
+      are cheap. The danger is uneven load. If the key grows over time, such as a timestamp or an
+      auto-increment id, every new write lands on the last range, and that shard does all the work.
+    status: { s3: hot }
+    badges:
+      s1: "ids 1 – 100M"
+      s2: "ids 100M – 200M"
+      s3: { text: "ids 200M+ · all new writes", tone: bad }
+    flows:
+      - { edge: app-r, dots: 4 }
+      - { edge: r-s3, dots: 4, speed: fast, tone: warn }
+    changes:
+      - "~ Range: shard by key interval"
+      - "! Increasing keys make the newest shard hot"
+
+  - title: Hash partitioning
+    kind: technique
+    body: >-
+      Instead, hash the key and use the hash to pick a shard: `hash(user_id) mod 3`. Hashes look
+      random, so keys spread evenly even when ids are sequential. The cost: neighbouring keys are
+      now scattered, so "all users between X and Y" has to ask every shard.
+    status: {}
+    badges:
+      router: "hash(id) mod 3"
+      s1: { text: 33%, tone: good }
+      s2: { text: 33%, tone: good }
+      s3: { text: 33%, tone: good }
+    flows:
+      - { edge: app-r, dots: 4 }
+      - { edge: r-s1, dots: 2 }
+      - { edge: r-s2, dots: 2 }
+      - { edge: r-s3, dots: 2 }
+    changes:
+      - "~ Hash: even spread"
+      - "! Range scans become scatter-gather"
+
+  - title: "Case: adding a fourth shard"
+    kind: case
+    body: >-
+      Growth continues and you add Shard D. But with `mod N`, changing N from 3 to 4 changes the
+      answer for about 75% of keys, so most of the data must move at once. Two common fixes:
+      **consistent hashing**, where only about 1/N of the keys move, or many fixed **logical
+      partitions** (say 1,024) mapped to machines, where you move whole partitions to the new shard.
+    add: [s4]
+    status: { s4: focus }
+    badges:
+      router: { text: "mod 3 → mod 4", tone: bad }
+      s4: { text: receiving data, tone: warn }
+    flows:
+      - { edge: r-s1, dots: 2, tone: warn }
+      - { edge: r-s2, dots: 2, tone: warn }
+      - { edge: r-s3, dots: 2, tone: warn }
+      - { edge: r-s4, dots: 3, tone: warn }
+    metrics:
+      - { label: keys moved (mod N), value: ~75%, tone: bad }
+      - { label: with consistent hashing, value: ~25%, tone: good }
+    changes:
+      - "+ Shard D"
+      - "! mod N reshuffles almost everything"
+      - "~ Fix: consistent hashing or fixed logical partitions"
+
+  - title: "Case: the celebrity row"
+    kind: case
+    body: >-
+      Even with perfect hashing, one key can be hot: a celebrity's profile gets 30% of all reads,
+      and they all land on Shard B. Options: cache the hot rows, add read replicas to that shard,
+      or split the hot key by adding a suffix (`user42#1 … user42#8`) and combining the parts on
+      read.
+    status: { s2: hot }
+    badges:
+      s2: { text: "user 42 · 30% of traffic", tone: bad }
+    flows:
+      - { edge: app-r, dots: 4 }
+      - { edge: r-s2, dots: 5, speed: fast, tone: bad }
+      - { edge: r-s1, dots: 1 }
+      - { edge: r-s3, dots: 1 }
+      - { edge: r-s4, dots: 1 }
+    changes:
+      - "! A single hot key overloads one shard"
+      - "+ Fix: cache it, replicate it, or split it with suffixes"
+
+  - title: Queries that cross shards
+    kind: tradeoff
+    body: >-
+      "Top 10 posts across all users" must ask every shard and merge the answers (scatter-gather),
+      so it is as slow as the slowest shard. Joins and transactions across shards are hard too.
+      Choose the key so the common path stays on one shard, and serve global views from a
+      separate store (a search index or a precomputed table).
+    status: {}
+    flows:
+      - { edge: r-s1, dots: 1 }
+      - { edge: r-s2, dots: 1 }
+      - { edge: r-s3, dots: 1 }
+      - { edge: r-s4, dots: 1 }
+      - { edge: r-s1, dots: 1, back: true, tone: good }
+      - { edge: r-s2, dots: 1, back: true, tone: good }
+      - { edge: r-s3, dots: 1, back: true, tone: good }
+      - { edge: r-s4, dots: 1, back: true, tone: good }
+    badges:
+      router: { text: merge top 10 from 4 shards, tone: warn }
+    changes:
+      - "# Single-shard queries: fast"
+      - "! Cross-shard queries: fan out, slowest shard wins"
+      - "# No cross-shard joins; transactions need sagas"
+
+  - title: Recap
+    kind: recap
+    body: >-
+      Sharding scales writes and storage by giving each machine a slice of the rows. The partition
+      key decides everything: it should spread load evenly and keep common queries on one shard.
+      Plan for resharding and hot keys before they happen.
+    flows:
+      - { edge: app-r, dots: 3 }
+      - { edge: r-s1, dots: 1 }
+      - { edge: r-s2, dots: 1 }
+      - { edge: r-s3, dots: 1 }
+      - { edge: r-s4, dots: 1 }
+    changes:
+      - "= Writes and storage scale with shard count"
+      - "= Even spread with hashing"
+      - "= Resharding plan: consistent hashing or logical partitions"
+
+takeaways:
+  - "Replicas scale **reads**; sharding scales **writes and storage**."
+  - The **partition key** should spread load evenly and match the most common query.
+  - "**Range** keeps scans cheap but risks hot ranges; **hash** spreads evenly but scatters ranges."
+  - "**mod N** reshuffles most keys on resize; use **consistent hashing** or **logical partitions**."
+  - Plan for **hot keys** and avoid **cross-shard** joins on the hot path.
+
+quiz:
+  - q: Your database is at its write limit but reads are fine. What helps most?
+    options: [More read replicas, Sharding, A bigger cache, A CDN]
+    answer: 1
+    why: Every replica still applies every write. Only splitting the data spreads the writes.
+  - q: You shard orders by created_at ranges. What goes wrong?
+    options:
+      - Range queries get slow
+      - All new orders land on the newest shard
+      - Data spreads too evenly
+      - Nothing
+    answer: 1
+    why: Time always moves forward, so every new write goes to the last range and that one shard takes all the load.
+  - q: With hash(key) mod 4, you add a fifth shard. About how many keys move?
+    options: [None, About 20%, About 80%, Exactly 50%]
+    answer: 2
+    why: Most keys get a different remainder when N changes. Consistent hashing would move only about 1/5.
+  - q: A chat app shards messages. Which key keeps "load this conversation" on one shard?
+    options: [message_id, sender_id, conversation_id, timestamp]
+    answer: 2
+    why: The hot query reads one conversation, so sharding by conversation_id keeps those messages together.
+
+interview:
+  ask:
+    - How much data, how fast does it grow, and what is the write rate?
+    - What are the top two or three queries, and which field do they filter by?
+    - Do we need transactions across entities?
+    - Is popularity very uneven, for example celebrities or viral items?
+  say:
+    - "Writes are 25k/s and growing, beyond one primary, so I'll shard by user_id with hashing."
+    - "I'll use 1,024 logical partitions mapped to physical shards, so rebalancing moves whole partitions."
+    - "Global queries such as trending go to a separate precomputed store, not scatter-gather."
+  followUps:
+    - q: How do you reshard without downtime?
+      a: Copy the moving partitions to the new shard in the background, replay changes made during the copy (from the log or with dual writes), then switch the routing map and stop writes to the old copy.
+    - q: How do you generate unique ids across shards?
+      a: Avoid one global counter. Use something like Snowflake-style ids (time + machine + sequence) or UUIDs, so each shard creates ids independently.
+    - q: How do you handle a transaction that touches two shards?
+      a: Avoid it by choosing the key well. If you must, use a saga with compensating steps, or two-phase commit when the database supports it and the latency is acceptable.
+  redFlags:
+    - Sharding before trying caching, replicas or a bigger machine.
+    - Choosing a key that does not match the main query, so every request fans out.
+    - Using mod N with no resharding plan.
+  numbers:
+    - A single well-tuned primary handles roughly 10k–30k writes/s.
+    - Changing mod N to mod N+1 moves about N/(N+1) of all keys.

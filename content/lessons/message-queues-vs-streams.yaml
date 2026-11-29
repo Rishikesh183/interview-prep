@@ -1,0 +1,277 @@
+title: Queues and streams
+hook: Do slow work later, absorb spikes, and let many services react to the same event.
+minutes: 10
+learn:
+  - Why slow side effects should not run inside the request
+  - How a queue turns a spike into a backlog
+  - Acks, redelivery, idempotency and dead-letter queues
+  - How a stream (a log) differs from a queue
+  - Partitions, ordering and consumer groups
+
+diagram:
+  nodes:
+    - { id: api, type: service, label: Checkout API, x: 0, y: 1 }
+    - { id: queue, type: message_queue, label: Email queue, x: 1, y: 1 }
+    - { id: w1, type: worker, label: Email worker 1, x: 2, y: 0.5 }
+    - { id: w2, type: worker, label: Email worker 2, x: 2, y: 1.5 }
+    - { id: mail, type: external_service, label: Email provider, x: 3, y: 1 }
+    - { id: dlq, type: message_queue, label: DLQ, sub: dead-letter queue, x: 1, y: 2.3 }
+    - { id: stream, type: event_stream, label: Order events, sub: append-only log, x: 1, y: -0.6 }
+    - { id: analytics, type: stream_processor, label: Analytics, x: 2, y: -0.6 }
+    - { id: fraud, type: worker, label: Fraud check, x: 2, y: -1.6 }
+  edges:
+    - { id: api-mail, from: api, to: mail, label: send email (sync), manual: true }
+    - { id: api-q, from: api, to: queue, label: enqueue, async: true }
+    - { id: q-w1, from: queue, to: w1, async: true }
+    - { id: q-w2, from: queue, to: w2, async: true }
+    - { id: w1-mail, from: w1, to: mail }
+    - { id: w2-mail, from: w2, to: mail }
+    - { id: q-dlq, from: queue, to: dlq, label: after 5 tries, async: true, manual: true }
+    - { id: api-s, from: api, to: stream, label: OrderPlaced, async: true }
+    - { id: s-an, from: stream, to: analytics, async: true }
+    - { id: s-fr, from: stream, to: fraud, async: true }
+
+steps:
+  - title: Checkout waits for the email
+    kind: setup
+    body: >-
+      After an order is saved, the checkout API calls the email provider to send a receipt, and
+      only then answers the user. The email call takes 800 ms on a good day, so every checkout is
+      at least that slow.
+    add: [api, mail, api-mail]
+    flows:
+      - { edge: api-mail, dots: 2, speed: slow }
+    metrics:
+      - { label: checkout p50, value: 900 ms, tone: warn }
+    changes:
+      - "+ Checkout calls the email provider synchronously"
+
+  - title: The provider has a bad day
+    kind: problem
+    body: >-
+      The email provider starts timing out. Now checkouts hang and then fail, so customers cannot
+      pay because a receipt could not be sent. A slow side effect has become a single point of
+      failure for revenue.
+    status: { mail: down }
+    badges:
+      mail: { text: timeouts, tone: bad }
+      api: { text: checkout errors 30%, tone: bad }
+    flows:
+      - { edge: api-mail, dots: 3, speed: slow, tone: bad }
+    changes:
+      - "! A dependency the user does not care about is blocking payment"
+    tip: If the user does not need the result right now, it should not be in the request path.
+
+  - title: Put a queue in between
+    kind: technique
+    body: >-
+      The API now puts a "send receipt" **message** on a queue and answers straight away. A
+      **worker** pulls messages and calls the provider at its own pace. If the provider is down,
+      messages simply wait in the queue. Producer and consumer are **decoupled** in time.
+    remove: [api-mail]
+    add: [queue, w1]
+    status: {}
+    flows:
+      - { edge: api-q, dots: 3, speed: fast }
+      - { edge: q-w1, dots: 2 }
+      - { edge: w1-mail, dots: 1, speed: slow }
+    metrics:
+      - { label: checkout p50, value: 60 ms, tone: good }
+    changes:
+      - "+ Email queue and a worker"
+      - "~ API returns after enqueueing (≈ 5 ms)"
+      - "= Email outages no longer break checkout"
+
+  - title: A spike becomes a backlog
+    kind: insight
+    body: >-
+      A flash sale sends 20× the usual orders. The queue absorbs the burst: the backlog grows, but
+      nothing is lost and the API stays fast. Add more workers to drain it sooner, or let them catch
+      up after the peak. Autoscale workers on **queue depth** or **message age**.
+    add: [w2]
+    status: { queue: hot }
+    badges:
+      queue: { text: backlog 48k, tone: warn }
+    flows:
+      - { edge: api-q, dots: 5, speed: fast }
+      - { edge: q-w1, dots: 2 }
+      - { edge: q-w2, dots: 2 }
+      - { edge: w1-mail, dots: 1 }
+      - { edge: w2-mail, dots: 1 }
+    metrics:
+      - { label: oldest message, value: 4 min, tone: warn }
+    changes:
+      - "+ Worker 2"
+      - "~ Backlog absorbs the spike instead of the API"
+      - "# Scale on queue depth / age"
+
+  - title: A worker dies mid-job
+    kind: technique
+    body: >-
+      Worker 1 takes a message and crashes before finishing. Because it never **acknowledged** the
+      message, the queue makes it visible again after a timeout and worker 2 retries it. That is
+      **at-least-once** delivery: a message can be processed twice, so handlers must be
+      **idempotent** (for example, skip if this order's receipt was already sent). A message that
+      keeps failing goes to a **dead-letter queue** for a human to inspect.
+    add: [dlq, q-dlq]
+    status: { w1: down, queue: focus }
+    badges:
+      w1: { text: crashed before ack, tone: bad }
+      w2: { text: "retry · order 981", tone: good }
+    flows:
+      - { edge: q-w2, dots: 2 }
+      - { edge: w2-mail, dots: 1 }
+      - { edge: q-dlq, dots: 1, speed: slow, tone: bad }
+    changes:
+      - "~ No ack → message redelivered after visibility timeout"
+      - "! At-least-once: duplicates are possible"
+      - "+ Dead-letter queue after 5 failed tries"
+    tip: Ack after the work is done, and make the work safe to repeat.
+
+  - title: More services want the same event
+    kind: problem
+    body: >-
+      Analytics and fraud detection also want to know about every order. A queue hands each
+      message to **one** worker and deletes it once acked, so it is the wrong shape for "everyone
+      who cares should see this". You could add a queue per consumer, or switch to a log that many
+      readers can share.
+    status: {}
+    badges:
+      queue: one message → one consumer
+    flows:
+      - { edge: api-q, dots: 2 }
+      - { edge: q-w1, dots: 1 }
+      - { edge: q-w2, dots: 1 }
+    changes:
+      - "# Queue: work distribution, message deleted after ack"
+      - "! Analytics and fraud cannot read already-consumed messages"
+
+  - title: "A stream: one log, many readers"
+    kind: technique
+    body: >-
+      An **event stream** such as Kafka is an append-only log. The API appends `OrderPlaced`
+      once. Each consumer group keeps its own **offset** (how far it has read), so analytics and
+      fraud read the same events independently. Events are retained for days, so a new consumer
+      can start from the beginning and **replay** history.
+    add: [stream, analytics, fraud]
+    status: { stream: focus }
+    badges:
+      analytics: offset 10,482
+      fraud: offset 10,490
+    flows:
+      - { edge: api-s, dots: 3 }
+      - { edge: s-an, dots: 2 }
+      - { edge: s-fr, dots: 2 }
+    changes:
+      - "+ Order events stream (retained 7 days)"
+      - "+ Two consumer groups with their own offsets"
+      - "= Add consumers without touching the producer"
+
+  - title: Partitions and ordering
+    kind: technique
+    body: >-
+      A stream is split into **partitions** so it can scale. Order is guaranteed only within a
+      partition, so use the entity id as the key (here `order_id`): all events for one order stay
+      in order. Within a group each partition is read by one consumer, so the partition count caps
+      how many consumers can work in parallel.
+    status: {}
+    badges:
+      stream: "12 partitions · key = order_id"
+      analytics: 4 consumers
+    flows:
+      - { edge: api-s, dots: 4, speed: fast }
+      - { edge: s-an, dots: 3 }
+      - { edge: s-fr, dots: 2 }
+    changes:
+      - "~ Key by order_id → per-order ordering"
+      - "# Max parallel consumers per group = partitions"
+
+  - title: Queue or stream?
+    kind: tradeoff
+    body: >-
+      Use a **queue** (SQS, RabbitMQ) for jobs: each task done once by one worker, with per-message
+      acks, retries and delays. Use a **stream** (Kafka, Kinesis) for events: many independent
+      consumers, ordering per key, retention and replay. Many systems use both: an event on the
+      stream, and a consumer that turns it into jobs on a queue.
+    flows:
+      - { edge: api-q, dots: 2 }
+      - { edge: q-w2, dots: 1 }
+      - { edge: api-s, dots: 2 }
+      - { edge: s-an, dots: 1 }
+      - { edge: s-fr, dots: 1 }
+    changes:
+      - "# Queue: tasks, one consumer each, deleted on ack"
+      - "# Stream: facts, many consumers, retained, replayable"
+
+  - title: Recap
+    kind: recap
+    body: >-
+      Asynchronous messaging takes slow or flaky work out of the request path and turns spikes
+      into backlogs. Queues distribute jobs; streams broadcast events that many services can
+      replay. Either way delivery is at-least-once, so make handlers idempotent.
+    flows:
+      - { edge: api-q, dots: 2 }
+      - { edge: q-w2, dots: 1 }
+      - { edge: w2-mail, dots: 1 }
+      - { edge: api-s, dots: 2 }
+      - { edge: s-an, dots: 1 }
+      - { edge: s-fr, dots: 1 }
+    changes:
+      - "= Fast checkout, email sent in the background"
+      - "= Many consumers of OrderPlaced"
+      - "= Idempotent handlers, DLQ for poison messages"
+
+takeaways:
+  - Move slow, non-essential work **out of the request path** with a queue.
+  - Queues turn **spikes into backlogs**; scale workers on queue depth or age.
+  - Delivery is **at-least-once**, so ack after work and make handlers **idempotent**; use a **DLQ**.
+  - "A **stream** is a retained log: many consumer groups, each with its own **offset**, can replay."
+  - Ordering holds **within a partition**; key by entity id. Partitions cap consumer parallelism.
+
+quiz:
+  - q: Three teams need every OrderPlaced event, and a fourth team will join next month and needs history. What fits?
+    options:
+      [One queue shared by all, An event stream with consumer groups, Direct HTTP calls, A cron job]
+    answer: 1
+    why: A stream keeps events after they are read, gives each group its own offset, and lets a new group replay from the start.
+  - q: A worker crashes after charging a card but before acking. What happens next, and what must you have?
+    options:
+      - The message is lost; nothing needed
+      - The message is redelivered; the handler must be idempotent
+      - The queue deletes it; add logging
+      - The producer resends; add a lock
+    answer: 1
+    why: Unacked messages come back, so the charge could run twice unless the handler checks an idempotency key.
+  - q: You need events for each user to be processed in order. How do you key the stream?
+    options: [Random key, Timestamp, user_id, "No key: use one partition always"]
+    answer: 2
+    why: Keying by user_id sends all of a user's events to one partition, where order is preserved, while still spreading users across partitions.
+  - q: The topic has 6 partitions. You run 10 consumers in one group. How many are busy?
+    options: ["10", "6", "1", "It depends on message size"]
+    answer: 1
+    why: Each partition is read by one consumer in a group, so 4 consumers sit idle.
+
+interview:
+  ask:
+    - Does the user need the result now, or just confirmation that it will happen?
+    - How many consumers need each event, and do they need history?
+    - Does order matter, and per what (user, order, account)?
+    - What happens if a message is processed twice?
+  say:
+    - "Sending the receipt doesn't need to block checkout, so I'll enqueue it and return 202."
+    - "Order events go to Kafka keyed by order_id, so each order's events stay in order."
+    - "Delivery is at-least-once, so consumers dedupe on event id, and poison messages go to a DLQ."
+  followUps:
+    - q: How do you make sure the database write and the event publish both happen?
+      a: Use the transactional outbox. Write the event to an outbox table in the same transaction as the order, and have a relay publish it. Or use change data capture on the orders table.
+    - q: Can you get exactly-once processing?
+      a: End to end, not really. Use at-least-once delivery plus idempotent consumers (a dedupe key or upsert). Some streams offer exactly-once within their own system, but side effects outside still need idempotency.
+    - q: The backlog keeps growing. What do you do?
+      a: Scale consumers (up to the partition count for streams), find slow or failing messages, and if the backlog is sustained, either add partitions and capacity or shed low-priority work.
+  redFlags:
+    - Using a queue where several services need the same events.
+    - Claiming exactly-once delivery without idempotent consumers.
+    - Expecting global ordering from a partitioned stream.
+  numbers:
+    - "A Kafka partition handles roughly 5–10 MB/s of writes; plan partitions for the peak consumer count."
+    - Typical retention is 1–7 days for events, longer for an event-sourced log.

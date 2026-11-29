@@ -1,0 +1,217 @@
+title: Offline and recovery
+hook: Save locally first, sync later, and never lose what the user typed.
+minutes: 9
+learn:
+  - Why "send, then update the UI" fails offline
+  - Local-first writes with an outbox
+  - Syncing with versions and resolving conflicts
+  - Reconnecting live updates without gaps
+  - Service workers and what they cannot do
+
+diagram:
+  nodes:
+    - { id: sw, type: service_worker, label: Service worker, sub: cached app shell, x: 0, y: -0.2 }
+    - { id: ui, type: ui_component, label: Notes app, sub: reads local data, x: 0, y: 1 }
+    - { id: idb, type: browser_storage, label: IndexedDB, sub: records + outbox, x: 1, y: 2.2 }
+    - { id: sync, type: api_client, label: Sync engine, x: 1, y: 1 }
+    - { id: server, type: service, label: Notes API, x: 2, y: 1 }
+    - { id: live, type: realtime_client, label: Live channel, sub: SSE / WebSocket, x: 1, y: -0.2 }
+  edges:
+    - { id: ui-server, from: ui, to: server, label: PUT and wait, manual: true }
+    - { id: ui-idb, from: ui, to: idb, label: save locally }
+    - { id: idb-sync, from: idb, to: sync, label: outbox ops }
+    - { id: sync-server, from: sync, to: server, label: "PUT · expected v7" }
+    - { id: server-live, from: server, to: live, label: changes }
+    - { id: live-ui, from: live, to: ui }
+    - { id: sw-ui, from: sw, to: ui, label: shell from cache }
+
+steps:
+  - title: Field work, patchy signal
+    kind: setup
+    body: >-
+      Inspectors write notes on site, often with weak or no signal. The app sends each change to the server
+      and updates the screen when the server answers.
+    add: [ui, server, ui-server]
+    flows:
+      - { edge: ui-server, dots: 2 }
+    changes:
+      - "+ Every edit waits for the network"
+
+  - title: Offline means lost work
+    kind: problem
+    body: >-
+      In a basement the request fails, the spinner spins, and the user's paragraph vanishes on reload. Even
+      on a slow connection every keystroke-save takes seconds. The network is in the critical path of
+      every action.
+    status: { server: down }
+    badges:
+      ui: { text: "save failed · text lost", tone: bad }
+    flows:
+      - { edge: ui-server, dots: 2, tone: bad }
+    changes:
+      - "! Network failure = lost edits"
+
+  - title: Save locally first
+    kind: technique
+    body: >-
+      Write each change to **IndexedDB** immediately, and in the **same transaction** add an **outbox**
+      entry describing the operation with a stable **mutation id**. The UI reads from local data, so it
+      updates instantly and survives reloads, offline or not.
+    remove: [ui-server]
+    add: [idb]
+    status: {}
+    badges:
+      idb: { text: "note n4 + op m_31 (atomic)", tone: good }
+    flows:
+      - { edge: ui-idb, dots: 2, tone: good }
+    changes:
+      - "+ Local record + outbox op in one transaction"
+      - "= Instant UI, nothing lost on reload"
+
+  - title: Sync when you can
+    kind: technique
+    body: >-
+      A **sync engine** sends outbox operations to the server in order when online, each with its mutation
+      id (so retries are idempotent) and the **version** it was based on. Only after the server confirms is
+      the operation removed from the outbox. A successful connection alone does not mean changes arrived.
+    add: [sync]
+    badges:
+      sync: { text: "m_31 confirmed → remove", tone: good }
+    flows:
+      - { edge: idb-sync, dots: 2 }
+      - { edge: sync-server, dots: 2 }
+      - { edge: sync-server, dots: 1, back: true, tone: good }
+    changes:
+      - "+ Ordered, idempotent replay of the outbox"
+
+  - title: "Case: two people edited the same note"
+    kind: case
+    body: >-
+      Asha edited note n4 offline, based on version 7. Meanwhile Ben saved version 8. Asha's sync says
+      "expected v7", so the server **rejects** it instead of overwriting Ben. The app then merges (by field,
+      or by text operations), or shows both versions and asks. Never silently drop either edit.
+    status: { server: hot }
+    badges:
+      server: { text: "409 · current is v8", tone: warn }
+      ui: "merge or choose"
+    flows:
+      - { edge: sync-server, dots: 1, tone: warn }
+      - { edge: sync-server, dots: 1, back: true, tone: warn }
+    changes:
+      - "+ Version check prevents silent overwrites"
+      - "+ Explicit merge or user choice"
+
+  - title: Reconnect without gaps
+    kind: technique
+    body: >-
+      Live updates arrive over SSE or a WebSocket, which do not replay what you missed while disconnected.
+      On reconnect, send the **last seen sequence** or cursor, **backfill** the gap from the API, and
+      **dedupe** events you already applied.
+    add: [live]
+    status: {}
+    badges:
+      live: { text: "resume after seq 1,204", tone: good }
+    flows:
+      - { edge: server-live, dots: 2 }
+      - { edge: live-ui, dots: 2 }
+    changes:
+      - "+ Cursor-based catch-up and dedupe"
+
+  - title: Open the app with no network
+    kind: technique
+    body: >-
+      A **service worker** serves a cached, **versioned** app shell so the app starts offline, and updates
+      it with an explicit policy (for example, prompt to reload when a new version is ready). It is not a
+      permanent background process: the browser stops it between events, so do not rely on it to run sync
+      forever.
+    add: [sw]
+    badges:
+      sw: { text: "shell v42 cached", tone: good }
+    flows:
+      - { edge: sw-ui, dots: 2, tone: good }
+    changes:
+      - "+ Versioned offline shell"
+      - "# Not a long-running background job"
+
+  - title: The cost of local-first
+    kind: tradeoff
+    body: >-
+      You now own conflict resolution, storage quotas, schema migrations of local data, and clearing private
+      data on sign-out from shared devices. If the product only needs occasional freshness, simple polling
+      and online-only edits may be enough.
+    flows:
+      - { edge: ui-idb, dots: 1 }
+      - { edge: idb-sync, dots: 1 }
+    changes:
+      - "# Conflicts · quotas · migrations · sign-out cleanup"
+
+  - title: Recap
+    kind: recap
+    body: >-
+      Write locally first with an atomic outbox entry, sync in order with mutation ids and expected
+      versions, resolve conflicts explicitly, catch up live updates from a cursor, and serve a versioned
+      shell from a service worker. Only build this when offline really matters.
+    flows:
+      - { edge: ui-idb, dots: 2, tone: good }
+      - { edge: idb-sync, dots: 1 }
+      - { edge: sync-server, dots: 1 }
+      - { edge: server-live, dots: 1 }
+      - { edge: live-ui, dots: 1 }
+    changes:
+      - "= Works offline, never loses edits"
+
+takeaways:
+  - "**Local-first**: write to IndexedDB plus an **outbox op** in one transaction."
+  - Sync in order with **mutation ids** (idempotent) and **expected versions**.
+  - Version conflicts get **explicit merges**, never silent overwrites.
+  - Live channels don't replay; reconnect with a **cursor**, backfill and dedupe.
+  - Service workers cache a **versioned shell**; they are not permanent background jobs.
+
+quiz:
+  - q: What should happen in the same local transaction as saving an offline edit?
+    options:
+      - Sending it to the server
+      - Adding an outbox entry with a stable mutation id
+      - Clearing the cache
+      - Registering a service worker
+    answer: 1
+    why: Recording the operation atomically with the data guarantees it will be synced later.
+  - q: Two users edited the same note offline. How does the server avoid losing one edit?
+    options:
+      - Last write wins silently
+      - Each update carries the version it was based on; mismatches are rejected and merged
+      - Lock the note for a day
+      - Ignore the second edit
+    answer: 1
+    why: Optimistic concurrency with versions detects conflicts so they can be resolved explicitly.
+  - q: After a reconnect, how does the app get live events it missed?
+    options:
+      - The WebSocket replays them
+      - Send the last seen sequence and backfill from the API
+      - Reload the page
+      - They are not needed
+    answer: 1
+    why: Real-time channels deliver from now on; history must be fetched from a cursor.
+
+interview:
+  ask:
+    - How long might users be offline, and how much will they edit meanwhile?
+    - Can two people edit the same item?
+    - Are devices shared, and is the data private?
+  say:
+    - "Edits go to IndexedDB with an outbox entry in one transaction; the UI only reads local data."
+    - "The sync engine replays the outbox in order with mutation ids and expected versions; the server rejects stale versions."
+    - "On reconnect we resume the event stream from the last sequence and backfill gaps."
+  followUps:
+    - q: How do you merge conflicting edits?
+      a: Merge by field when edits touch different fields; for text, use operational transforms or CRDTs; otherwise show both versions and let the user choose.
+    - q: What happens on sign-out on a shared device?
+      a: Block sign-out while the outbox has unsynced work (or warn clearly), then delete the user's local databases and cached private responses.
+    - q: How do you migrate local data when the schema changes?
+      a: Version the IndexedDB schema and run migrations on open, keeping the outbox format backward compatible until old operations are flushed.
+  redFlags:
+    - Network-first saves with no local copy.
+    - Last-write-wins that silently discards edits.
+    - Expecting a service worker to sync continuously in the background.
+  numbers:
+    - Browser storage quotas vary by browser and device; plan for eviction and quota errors.

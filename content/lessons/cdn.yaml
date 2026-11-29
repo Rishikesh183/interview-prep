@@ -1,0 +1,263 @@
+title: CDN
+hook: Copy your files to servers near every user, and the ocean stops being your problem.
+minutes: 8
+learn:
+  - Why distance dominates load time for static files
+  - Edge hits, misses and the origin
+  - Cache-Control, TTLs and versioned file names
+  - Signed URLs for private content
+  - Origin shields and what does not cache
+
+diagram:
+  nodes:
+    - { id: u1, type: web_client, label: Priya · Chennai, x: 0, y: 0.5 }
+    - { id: u2, type: mobile_client, label: Arjun · Chennai, x: 0, y: 1.7 }
+    - { id: edge, type: cdn, label: CDN edge, sub: Chennai, x: 1, y: 1.1 }
+    - { id: shield, type: cdn, label: Origin shield, sub: regional, x: 2, y: 1.1 }
+    - { id: origin, type: object_storage, label: Origin, sub: S3 · Virginia, x: 3, y: 1.1 }
+    - { id: app, type: service, label: App API, sub: personalised data, x: 3, y: 2.3 }
+  edges:
+    - { id: u1-origin, from: u1, to: origin, label: ~250 ms round trip, manual: true }
+    - { id: u2-origin, from: u2, to: origin, manual: true }
+    - { id: u1-edge, from: u1, to: edge }
+    - { id: u2-edge, from: u2, to: edge }
+    - { id: edge-origin, from: edge, to: origin, label: on a miss, manual: true }
+    - { id: edge-shield, from: edge, to: shield, label: on a miss, manual: true }
+    - { id: shield-origin, from: shield, to: origin, manual: true }
+    - { id: u2-app, from: u2, to: app, label: "GET /v1/me", manual: true }
+
+steps:
+  - title: Every file crosses the ocean
+    kind: setup
+    body: >-
+      Your images and scripts live in object storage in Virginia. A user in Chennai opens the
+      site: each of its 60 files makes a round trip of about 250 ms across the world. Your server
+      is fast, but distance is not something a faster server can fix.
+    add: [u1, origin, u1-origin]
+    flows:
+      - { edge: u1-origin, dots: 3, speed: slow }
+    metrics:
+      - { label: round trip, value: 250 ms, tone: bad }
+      - { label: page load, value: 3.8 s, tone: bad }
+    changes:
+      - "# Light in fibre: ~200 km per ms; Chennai ↔ Virginia ≈ 14,000 km"
+
+  - title: Popularity makes it worse
+    kind: problem
+    body: >-
+      A thousand users in the same city download the same logo, the same hero image and the same
+      script bundle, each from Virginia. You pay for the bandwidth every time, and the origin
+      takes every request, even though the bytes never change.
+    add: [u2, u2-origin]
+    status: { origin: hot }
+    badges:
+      origin: { text: "same file × 1,000", tone: bad }
+    flows:
+      - { edge: u1-origin, dots: 4, speed: slow, tone: warn }
+      - { edge: u2-origin, dots: 4, speed: slow, tone: warn }
+    changes:
+      - "! Same bytes sent across the world again and again"
+      - "! Origin bandwidth bill grows with every user"
+
+  - title: Serve from an edge near the user
+    kind: technique
+    body: >-
+      A **CDN** runs cache servers (edges) in hundreds of cities. Users reach the nearest one,
+      usually through DNS or anycast. The first request for a file is a **miss**: the edge fetches
+      it from your **origin** and keeps a copy. Every later request in that city is a **hit**,
+      served locally.
+    remove: [u1-origin, u2-origin]
+    add: [edge, edge-origin]
+    status: {}
+    badges:
+      edge: { text: "miss → fetch, then cache", tone: warn }
+    flows:
+      - { edge: u1-edge, dots: 2 }
+      - { edge: edge-origin, dots: 1, speed: slow }
+      - { edge: edge-origin, dots: 1, back: true, speed: slow, tone: good }
+    changes:
+      - "+ CDN edge in Chennai"
+      - "~ First request: edge fetches from origin and caches"
+
+  - title: Hits never leave the city
+    kind: insight
+    body: >-
+      Arjun asks for the same image a minute later. The edge already has it and answers in about
+      20 ms. The origin sees nothing. With a 95% hit ratio, the origin serves one request in
+      twenty, and the rest of the world gets local speed.
+    badges:
+      edge: { text: hit ratio 95%, tone: good }
+    flows:
+      - { edge: u1-edge, dots: 3, tone: good }
+      - { edge: u2-edge, dots: 3, tone: good }
+    metrics:
+      - { label: round trip, value: 20 ms, tone: good }
+      - { label: page load, value: 0.6 s, tone: good }
+    changes:
+      - "= 20 ms instead of 250 ms"
+      - "= Origin traffic ÷ 20"
+
+  - title: Tell the CDN how long to keep things
+    kind: technique
+    body: >-
+      Your origin's **Cache-Control** header sets how long edges and browsers may keep a file.
+      Put a content hash in file names (`app.7c1d.js`) and cache them for a year with `immutable`:
+      when the file changes, its name changes too, so there is nothing to invalidate. Keep the
+      HTML that points at them on a short TTL.
+    badges:
+      edge: "app.7c1d.js · max-age 1 year"
+      origin: "index.html · max-age 60"
+    flows:
+      - { edge: u1-edge, dots: 2, tone: good }
+      - { edge: u2-edge, dots: 2, tone: good }
+    changes:
+      - "+ Hashed file names with long TTLs"
+      - "+ Short TTL on HTML"
+    tip: Versioned URLs beat purges. A new name is a new file everywhere at once.
+
+  - title: "Case: fixing a typo in a cached file"
+    kind: case
+    body: >-
+      You overwrote `banner.png` in place, and now hundreds of edges keep serving the old one until
+      its TTL expires. A **purge** asks every edge to drop it, but it takes time to spread and some
+      providers limit or charge for it. This is exactly why versioned names are the default and
+      purges are the exception.
+    status: { edge: hot }
+    badges:
+      edge: { text: old banner.png until TTL, tone: bad }
+    flows:
+      - { edge: u1-edge, dots: 2, tone: warn }
+      - { edge: u2-edge, dots: 2, tone: warn }
+    changes:
+      - "! Same name, new content = stale copies everywhere"
+      - "~ Purge works, but slowly; rename instead"
+
+  - title: Private files with signed URLs
+    kind: technique
+    body: >-
+      Paid videos must not be fetched by anyone who finds the link. Your API hands an authorised
+      user a **signed URL**: the path plus an expiry time and a signature made with a secret key.
+      The edge checks the signature and expiry before serving, so it still caches the file while
+      only valid links get it.
+    status: {}
+    badges:
+      edge: { text: checks signature + expiry, tone: good }
+      u1-edge: "…/lesson7.mp4?exp=1714&sig=…"
+    flows:
+      - { edge: u1-edge, dots: 2, tone: good }
+    changes:
+      - "+ Signed URLs that expire in minutes"
+      - "= Cached at the edge, still access-controlled"
+
+  - title: Shield the origin from miss storms
+    kind: technique
+    body: >-
+      A new trailer goes live and hundreds of edges miss at the same moment, each one asking the
+      origin. An **origin shield** is one regional cache layer between the edges and the origin:
+      edges ask the shield, so the origin sees one request per file instead of one per edge.
+    remove: [edge-origin]
+    add: [shield, edge-shield, shield-origin]
+    status: { shield: focus }
+    badges:
+      shield: { text: collapses misses, tone: good }
+    flows:
+      - { edge: u1-edge, dots: 3 }
+      - { edge: u2-edge, dots: 3 }
+      - { edge: edge-shield, dots: 3, tone: warn }
+      - { edge: shield-origin, dots: 1, speed: slow }
+    changes:
+      - "+ Regional shield between edges and origin"
+      - "= Origin sees one fetch per file, not per edge"
+
+  - title: What a CDN does not fix
+    kind: tradeoff
+    body: >-
+      Personalised responses (your inbox, your cart) are different for every user, so they rarely
+      cache. They still go to your API, although the CDN can keep the connection warm and terminate
+      TLS nearby. The CDN also costs money per byte; it is usually cheaper than serving from your
+      own servers, but not free.
+    add: [app, u2-app]
+    status: {}
+    badges:
+      app: { text: not cacheable, tone: warn }
+    flows:
+      - { edge: u1-edge, dots: 2, tone: good }
+      - { edge: u2-edge, dots: 2, tone: good }
+      - { edge: u2-app, dots: 2, speed: slow }
+    changes:
+      - "# Static and media: CDN"
+      - "# Personalised API calls: origin (maybe a regional deployment)"
+
+  - title: Recap
+    kind: recap
+    body: >-
+      A CDN serves files from edges near users: misses fill from the origin, hits never leave the
+      city. Version file names and use long TTLs, sign URLs for private content, and add a shield
+      to protect the origin. Dynamic, per-user data still needs your servers.
+    remove: [app, u2-app]
+    flows:
+      - { edge: u1-edge, dots: 3, tone: good }
+      - { edge: u2-edge, dots: 3, tone: good }
+      - { edge: edge-shield, dots: 1 }
+      - { edge: shield-origin, dots: 1, speed: slow }
+    changes:
+      - "= Local speed for static and media"
+      - "= Tiny origin load"
+
+takeaways:
+  - Distance sets a latency floor; a **CDN** moves content close to users.
+  - "Edge **miss** → fetch from **origin** and cache; **hits** are served locally."
+  - "**Versioned file names** + long TTLs; short TTL on HTML. Purges are the exception."
+  - "**Signed URLs** protect private files while still caching them."
+  - An **origin shield** collapses miss storms; personalised responses rarely cache.
+
+quiz:
+  - q: You change styles.css but users still see the old styles for hours. What is the best long-term fix?
+    options:
+      - Set TTL to zero for everything
+      - Put a content hash in the file name and reference the new name
+      - Purge the CDN after every deploy
+      - Stop using a CDN for CSS
+    answer: 1
+    why: A new name is a new cache entry everywhere instantly, and old pages keep working with the old file.
+  - q: Which of these benefits least from a CDN?
+    options: [Product images, The JavaScript bundle, A user's private inbox API, Video segments]
+    answer: 2
+    why: An inbox is different for each user, so edge copies are rarely reused.
+  - q: How can paid videos be cached at the edge but only watched by paying users?
+    options:
+      - Do not cache them
+      - Signed URLs with an expiry that the edge checks
+      - Hide the URL in JavaScript
+      - Use HTTP instead of HTTPS
+    answer: 1
+    why: The edge verifies the signature and expiry, so it can serve cached bytes only to requests your API authorised.
+  - q: A launch makes 300 edges miss the same file at once. What protects the origin?
+    options: [A longer TTL, An origin shield, More edges, A bigger DNS TTL]
+    answer: 1
+    why: The shield is one cache layer that all edges ask, so the origin receives roughly one request per file.
+
+interview:
+  ask:
+    - Where are the users, and where is the origin?
+    - How much of the traffic is static or media versus personalised?
+    - Is any content private or paid?
+    - How quickly must updates appear?
+  say:
+    - "Static assets and media go through the CDN with versioned paths and year-long TTLs; the origin is object storage."
+    - "Paid content uses short-lived signed URLs, so the edge can cache it without making it public."
+    - "The CDN is why video bandwidth never reaches our servers."
+  followUps:
+    - q: How do you update a file cached at hundreds of edges?
+      a: Avoid it by publishing under a new versioned name and pointing HTML at it. If you must replace in place, purge it and accept that the purge takes a little time to spread.
+    - q: What happens on a miss storm?
+      a: Many edges miss at once and all hit the origin. An origin shield, request collapsing at the edge, and pre-warming popular files before a launch keep the origin safe.
+    - q: Can a CDN cache API responses?
+      a: Yes, for public, shared responses such as a product catalogue, with short TTLs and the right Cache-Control and Vary headers. Never cache per-user responses as public.
+  redFlags:
+    - Serving large media directly from app servers.
+    - Overwriting files in place and relying on purges.
+    - Caching personalised responses at the edge without care.
+  numbers:
+    - "Light in fibre: about 200 km per ms, so one round trip across the world is 150–300 ms."
+    - A good static hit ratio is 90–99%.

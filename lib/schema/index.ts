@@ -16,3 +16,4 @@ export * from "./walkthrough";
 export * from "./leaderboard";
 export * from "./draft";
 export * from "./submission";
+export * from "./lesson";

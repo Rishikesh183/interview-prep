@@ -1,0 +1,243 @@
+title: WebSockets and real-time
+hook: HTTP waits to be asked. For chat and live updates, keep a line open so the server can speak first.
+minutes: 9
+learn:
+  - Polling, long polling, SSE and WebSockets
+  - Why socket servers are stateful
+  - Reaching a user connected to another server
+  - Heartbeats and presence
+  - Reconnects, catch-up and deploys
+
+diagram:
+  nodes:
+    - { id: alice, type: web_client, label: Alice, x: 0, y: 0 }
+    - { id: bob, type: mobile_client, label: Bob, x: 0, y: 2 }
+    - { id: lb, type: load_balancer, label: L4 balancer, sub: long-lived TCP, x: 1, y: 1 }
+    - { id: wsa, type: websocket_server, label: Socket server A, x: 2, y: 0 }
+    - { id: wsb, type: websocket_server, label: Socket server B, x: 2, y: 2 }
+    - { id: bus, type: pub_sub, label: Pub/sub, sub: "user:{id} channels", x: 3, y: 1 }
+    - { id: db, type: sql_db, label: Messages DB, x: 3, y: 2.3 }
+  edges:
+    - { id: poll, from: alice, to: wsa, label: GET every 2 s, manual: true }
+    - { id: alice-lb, from: alice, to: lb, label: WebSocket }
+    - { id: bob-lb, from: bob, to: lb, label: WebSocket }
+    - { id: lb-wsa, from: lb, to: wsa }
+    - { id: lb-wsb, from: lb, to: wsb }
+    - { id: wsa-bus, from: wsa, to: bus, label: publish }
+    - { id: bus-wsb, from: bus, to: wsb, label: deliver }
+    - { id: wsb-db, from: wsb, to: db, label: catch up }
+
+steps:
+  - title: Polling asks too often
+    kind: setup
+    body: >-
+      Chat needs the server to tell Alice when Bob writes. Plain HTTP only answers questions, so the first
+      version **polls**: Alice asks "anything new?" every 2 seconds. Almost every answer is "no", yet each
+      costs a request, and a new message can still wait up to 2 seconds.
+    add: [alice, wsa, poll]
+    status: { wsa: hot }
+    badges:
+      wsa: { text: "95% of polls: nothing new", tone: warn }
+    flows:
+      - { edge: poll, dots: 4, speed: fast, tone: warn }
+    changes:
+      - "! Wasted requests and up to 2 s delay"
+
+  - title: Long polling and SSE
+    kind: technique
+    body: >-
+      **Long polling** holds each request open until there is news (or a timeout), then the client asks
+      again. **Server-Sent Events (SSE)** keep one HTTP response open and stream events down it. Both are
+      simple and work through proxies; SSE is one-way, server to client, which is enough for feeds and
+      notifications.
+    status: {}
+    badges:
+      wsa: { text: "SSE: server → client only", tone: good }
+    flows:
+      - { edge: poll, dots: 1, back: true, tone: good }
+    changes:
+      - "+ Long poll: hold until news"
+      - "+ SSE: one-way event stream"
+
+  - title: WebSockets go both ways
+    kind: technique
+    body: >-
+      A **WebSocket** starts as an HTTP request that **upgrades** into a persistent, two-way connection.
+      Either side can send at any time with tiny framing overhead. Ideal for chat, multiplayer, and
+      collaborative editing. Many socket servers sit behind an **L4** load balancer that keeps each TCP
+      connection pinned to one server.
+    remove: [poll]
+    add: [bob, lb, wsb]
+    flows:
+      - { edge: alice-lb, dots: 2 }
+      - { edge: lb-wsa, dots: 2 }
+      - { edge: bob-lb, dots: 2 }
+      - { edge: lb-wsb, dots: 2 }
+    changes:
+      - "+ Persistent two-way connections"
+      - "+ Socket tier behind an L4 balancer"
+
+  - title: Connections are state
+    kind: insight
+    body: >-
+      Each open connection lives on **one** server and uses memory there (tens of KB). A server holding
+      50,000 connections is stateful: you cannot just send the next request elsewhere. A million online
+      users means about 20 socket servers, plus spare capacity for when one dies and its users reconnect.
+    badges:
+      wsa: { text: "50k connections", tone: warn }
+      wsb: { text: "50k connections", tone: warn }
+    metrics:
+      - { label: "1M users ÷ 50k", value: ~20 servers }
+    flows:
+      - { edge: lb-wsa, dots: 1 }
+      - { edge: lb-wsb, dots: 1 }
+    changes:
+      - "# Memory per connection × connections per server"
+
+  - title: Alice is on A, Bob is on B
+    kind: problem
+    body: >-
+      Alice sends Bob a message. Her socket is on server A; Bob's is on server B. A has no connection to
+      Bob. Servers need a way to hand messages to each other: a **pub/sub bus** where each server subscribes
+      to channels for the users it holds, or a **registry** mapping user to server.
+    add: [bus]
+    badges:
+      wsa: "Alice's socket"
+      wsb: "Bob's socket"
+      bus: { text: "publish user:bob", tone: good }
+    flows:
+      - { edge: alice-lb, dots: 1 }
+      - { edge: lb-wsa, dots: 1 }
+      - { edge: wsa-bus, dots: 2 }
+      - { edge: bus-wsb, dots: 2, tone: good }
+      - { edge: lb-wsb, dots: 1, back: true, tone: good }
+    changes:
+      - "+ Pub/sub between socket servers"
+      - "= Any server can reach any user"
+
+  - title: Heartbeats and presence
+    kind: technique
+    body: >-
+      A phone that loses signal does not close its socket politely. Send a **heartbeat** (ping/pong) every
+      20–30 seconds; a connection that misses several is dead. The same signal drives **presence**: a user
+      is online while at least one of their connections is alive.
+    badges:
+      bob: { text: "missed 3 pings → offline", tone: warn }
+      wsb: "ping / pong every 25 s"
+    flows:
+      - { edge: lb-wsb, dots: 1, speed: slow }
+    changes:
+      - "+ Heartbeats detect dead connections"
+      - "+ Presence derived from live connections"
+
+  - title: "Case: reconnect without losing messages"
+    kind: case
+    body: >-
+      Bob goes through a tunnel and reconnects to a different server. Messages sent meanwhile went to a
+      socket that no longer exists. The client sends its **last seen message id** on reconnect and the
+      server **fetches the gap from the database**. The socket is just a delivery path; storage is the
+      record.
+    add: [db]
+    status: { wsb: focus }
+    badges:
+      bob: { text: "reconnect · last id 812", tone: good }
+      db: "messages 813–820"
+    flows:
+      - { edge: wsb-db, dots: 2, back: true, tone: good }
+      - { edge: lb-wsb, dots: 2 }
+    changes:
+      - "+ Catch up from storage after reconnect"
+
+  - title: Deploys move everyone
+    kind: tradeoff
+    body: >-
+      Restarting a socket server drops all its connections at once, and 50,000 clients reconnecting in the
+      same second can flatten the others. Drain servers gradually, have clients reconnect with **random
+      backoff**, and keep spare capacity. Stateful tiers are harder to deploy and autoscale than stateless
+      HTTP servers.
+    status: { wsa: down }
+    badges:
+      wsa: { text: "draining for deploy", tone: warn }
+      alice: "reconnect in 0–10 s (jitter)"
+    flows:
+      - { edge: lb-wsb, dots: 3 }
+    changes:
+      - "! Mass reconnects can cause a stampede"
+      - "+ Drain slowly; jittered reconnects"
+
+  - title: Recap
+    kind: recap
+    body: >-
+      Use SSE or long polling for simple server-to-client updates and WebSockets for two-way real-time.
+      Socket servers are stateful: route between them with pub/sub, use heartbeats for liveness and
+      presence, catch up from storage on reconnect, and deploy with draining and jittered reconnects.
+    status: {}
+    flows:
+      - { edge: alice-lb, dots: 1 }
+      - { edge: lb-wsa, dots: 1 }
+      - { edge: wsa-bus, dots: 1 }
+      - { edge: bus-wsb, dots: 1 }
+      - { edge: lb-wsb, dots: 1 }
+    changes:
+      - "= Instant delivery, safe reconnects"
+
+takeaways:
+  - "**Polling** wastes requests; **long polling** and **SSE** push server-to-client; **WebSockets** are two-way."
+  - Socket servers are **stateful**; balance at **L4** and size by connections per server.
+  - Route between servers with **pub/sub** or a user → server **registry**.
+  - "**Heartbeats** detect dead connections and drive **presence**."
+  - Reconnect with the **last seen id** and catch up from storage; deploy with **jittered** reconnects.
+
+quiz:
+  - q: A news site only needs to push headlines to readers. What is the simplest fit?
+    options:
+      [WebSockets, Server-Sent Events, Short polling every second, gRPC streaming from the browser]
+    answer: 1
+    why: The data flows one way, server to client, which SSE handles simply over plain HTTP.
+  - q: Alice's socket is on server A and Bob's on server B. How does Alice's message reach Bob?
+    options:
+      - Server A opens a socket to Bob
+      - Server A publishes to Bob's channel; server B, subscribed for Bob, delivers it
+      - The load balancer forwards it
+      - Bob polls server A
+    answer: 1
+    why: A shared pub/sub bus (or a user-to-server registry) lets servers hand messages to each other.
+  - q: How does a client avoid losing messages sent while it was reconnecting?
+    options:
+      - Keep the old socket open
+      - Send its last seen message id and fetch the gap from storage
+      - Ask the user to refresh
+      - Increase the heartbeat interval
+    answer: 1
+    why: Live delivery can miss messages; the database is the complete record to catch up from.
+  - q: Why should clients reconnect with random backoff?
+    options:
+      - To save battery only
+      - So thousands of clients dropped at once do not all reconnect in the same instant
+      - Because WebSockets require it
+      - To improve encryption
+    answer: 1
+    why: Jitter spreads reconnects out and avoids overloading the remaining servers.
+
+interview:
+  ask:
+    - Is communication one-way or two-way?
+    - How many concurrent connections at peak?
+    - Do users need messages that arrived while they were offline?
+  say:
+    - "Clients hold a WebSocket to a socket tier behind an L4 balancer; each server holds about 50k connections."
+    - "Servers subscribe to user channels on Redis pub/sub, so a message reaches the server holding the recipient."
+    - "On reconnect the client sends its last message id and we backfill from Cassandra."
+  followUps:
+    - q: How do you know which server a user is on?
+      a: Either each server subscribes to channels for its connected users and publishers just publish to user:{id}, or a registry (Redis hash user → server) is updated on connect and disconnect and used to route directly.
+    - q: How do you handle a user with several devices?
+      a: Treat each connection separately; deliver to all of the user's live connections and track read state per user, not per device.
+    - q: When would you choose SSE over WebSockets?
+      a: When updates only flow from server to client. SSE is plain HTTP, reconnects automatically with a last-event id, and passes easily through proxies.
+  redFlags:
+    - Assuming a WebSocket guarantees delivery.
+    - Load-balancing sockets like stateless requests.
+    - No plan for reconnect storms during deploys.
+  numbers:
+    - Tens of thousands of connections per server; heartbeat every 20–30 s.

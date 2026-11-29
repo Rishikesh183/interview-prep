@@ -145,3 +145,196 @@
 [data-slot="scroll-area-scrollbar"] {
   display: none;
 }
+
+/* ---------- Learn: warm paper theme (scoped; the rest of the app keeps its theme) ---------- */
+.learn-paper {
+  --paper: #f6efe4;
+  --sheet: #fbf6ee;
+  --ink: #22201c;
+  --ink-soft: #4a4339;
+  --line: #e2d6c6;
+  --line-strong: #c9b9a4;
+  --rust: #c8643b;
+  --tone-normal: #3d6fb6;
+  --tone-good: #3f8a4f;
+  --tone-warn: #c98a1a;
+  --tone-bad: #c4452f;
+  --tile-clients: #fde2c8;
+  --tile-frontend: #f6d5df;
+  --tile-edge: #cfe1f3;
+  --tile-compute: #fbeab0;
+  --tile-storage: #e2d7f3;
+  --tile-messaging: #d4ecd6;
+  --tile-infra: #efdcc9;
+  --tile-annotation: #f4efc0;
+  --kind-setup: #cfe1f3;
+  --kind-problem: #f8cfc4;
+  --kind-insight: #fbeab0;
+  --kind-technique: #d4ecd6;
+  --kind-tradeoff: #e2d7f3;
+  --kind-case: #fde2c8;
+  --kind-solution: #c9ead9;
+  --kind-recap: #e8e1d6;
+
+  --background: var(--paper);
+  --foreground: var(--ink);
+  --card: #fffaf2;
+  --card-foreground: var(--ink);
+  --popover: #fffaf2;
+  --popover-foreground: var(--ink);
+  --primary: var(--rust);
+  --primary-foreground: #fffaf2;
+  --secondary: #efe5d6;
+  --secondary-foreground: var(--ink);
+  --muted: #efe5d6;
+  --muted-foreground: #75695c;
+  --accent: #efe5d6;
+  --accent-foreground: var(--ink);
+  --border: var(--line);
+  --input: var(--line-strong);
+  --ring: var(--rust);
+  background: var(--paper);
+  color: var(--ink);
+}
+
+.dark .learn-paper {
+  --paper: #1d1a16;
+  --sheet: #24201b;
+  --ink: #efe5d5;
+  --ink-soft: #cfc3b1;
+  --line: #3a332b;
+  --line-strong: #54493d;
+  --rust: #e07a4f;
+  --tone-normal: #7aa7e6;
+  --tone-good: #7cc48b;
+  --tone-warn: #e5b24f;
+  --tone-bad: #ec7a63;
+  --tile-clients: #5a4331;
+  --tile-frontend: #5a3a45;
+  --tile-edge: #2f4a63;
+  --tile-compute: #5a4d26;
+  --tile-storage: #46395e;
+  --tile-messaging: #314e38;
+  --tile-infra: #4f4234;
+  --tile-annotation: #55502a;
+  --kind-setup: #2f4a63;
+  --kind-problem: #63352c;
+  --kind-insight: #5a4d26;
+  --kind-technique: #314e38;
+  --kind-tradeoff: #46395e;
+  --kind-case: #5a4331;
+  --kind-solution: #2c5141;
+  --kind-recap: #3a342c;
+
+  --card: #2a251f;
+  --popover: #2a251f;
+  --primary-foreground: #1d1a16;
+  --secondary: #332d26;
+  --muted: #332d26;
+  --muted-foreground: #a6998a;
+  --accent: #332d26;
+}
+
+/* A sheet of paper with a hard offset shadow: the playful "cut-out card" look. */
+.paper-card {
+  background: var(--card);
+  border: 1.5px solid var(--ink);
+  border-radius: 14px;
+  box-shadow: 4px 4px 0 var(--ink);
+}
+.paper-card-soft {
+  background: var(--sheet);
+  border: 1px solid var(--line-strong);
+  border-radius: 14px;
+}
+.paper-grid {
+  background-image: radial-gradient(var(--line-strong) 1px, transparent 1px);
+  background-size: 22px 22px;
+}
+
+@keyframes lesson-pop {
+  0% {
+    opacity: 0;
+    transform: scale(0.6);
+  }
+  70% {
+    opacity: 1;
+    transform: scale(1.06);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+@keyframes lesson-fade {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+@keyframes lesson-pulse {
+  0%,
+  100% {
+    opacity: 0.25;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.7;
+    transform: scale(1.08);
+  }
+}
+@keyframes lesson-rise {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+@keyframes lesson-stamp {
+  0% {
+    opacity: 0;
+    transform: rotate(-12deg) scale(1.8);
+  }
+  60% {
+    opacity: 1;
+    transform: rotate(-6deg) scale(0.95);
+  }
+  100% {
+    opacity: 1;
+    transform: rotate(-6deg) scale(1);
+  }
+}
+.lesson-pop {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: lesson-pop 0.5s ease-out both;
+}
+.lesson-fade {
+  animation: lesson-fade 0.5s ease-out both;
+}
+.lesson-pulse {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: lesson-pulse 1.4s ease-in-out infinite;
+}
+.lesson-rise {
+  animation: lesson-rise 0.35s ease-out both;
+}
+.lesson-stamp {
+  animation: lesson-stamp 0.6s ease-out both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .lesson-pop,
+  .lesson-fade,
+  .lesson-pulse,
+  .lesson-rise,
+  .lesson-stamp {
+    animation: none;
+  }
+}

@@ -1,0 +1,215 @@
+title: Pub/sub
+hook: Publish once to a channel; everyone subscribed gets a copy, and the publisher never needs to know who.
+minutes: 8
+learn:
+  - Channels, publishers and subscribers
+  - Why fire-and-forget pub/sub loses messages
+  - Persist first, then publish
+  - Durable subscriptions and notification fan-out
+  - Pub/sub versus a work queue, and huge channels
+
+diagram:
+  nodes:
+    - { id: chat, type: service, label: Chat API, x: 0, y: 1 }
+    - { id: bus, type: pub_sub, label: Redis pub/sub, sub: fire-and-forget, x: 1, y: 1 }
+    - { id: ws1, type: websocket_server, label: Socket server A, x: 2, y: 0 }
+    - { id: ws2, type: websocket_server, label: Socket server B, x: 2, y: 1 }
+    - { id: db, type: sql_db, label: Messages DB, x: 0, y: 2.3 }
+    - { id: topic, type: event_stream, label: Durable topic, sub: keeps until acked, x: 1, y: 2.3 }
+    - { id: notif, type: notification_service, label: Notifier, sub: push · email, x: 2, y: 2.3 }
+  edges:
+    - { id: chat-bus, from: chat, to: bus, label: "PUBLISH room:42" }
+    - { id: bus-ws1, from: bus, to: ws1, label: subscribed }
+    - { id: bus-ws2, from: bus, to: ws2, label: subscribed }
+    - { id: chat-db, from: chat, to: db, label: save first }
+    - { id: chat-topic, from: chat, to: topic, async: true }
+    - { id: topic-notif, from: topic, to: notif, async: true }
+
+steps:
+  - title: Who needs this message?
+    kind: setup
+    body: >-
+      A chat message for room 42 must reach everyone in the room, and they are connected to different
+      socket servers. The chat API should not have to track which servers those are. With **pub/sub**,
+      it publishes to the channel `room:42` and the servers that care have **subscribed** to it.
+    add: [chat, bus, ws1, ws2]
+    flows:
+      - { edge: chat-bus, dots: 1 }
+      - { edge: bus-ws1, dots: 1 }
+      - { edge: bus-ws2, dots: 1 }
+    changes:
+      - "+ Channels decouple publishers from subscribers"
+
+  - title: One publish, many copies
+    kind: technique
+    body: >-
+      Every subscriber of a channel gets its own copy. Adding a new subscriber (an audit logger, a
+      moderation bot) needs no change to the publisher. Channels are cheap, so use fine-grained ones,
+      such as one per room or one per user.
+    badges:
+      bus: { text: "room:42 → 2 subscribers", tone: good }
+    flows:
+      - { edge: chat-bus, dots: 2 }
+      - { edge: bus-ws1, dots: 2, tone: good }
+      - { edge: bus-ws2, dots: 2, tone: good }
+    changes:
+      - "= Publisher unaware of who listens"
+
+  - title: Gone if nobody was listening
+    kind: problem
+    body: >-
+      Socket server B restarts for a deploy. Redis pub/sub is **fire-and-forget**: it delivers to whoever
+      is subscribed at that instant and keeps nothing. Messages published while B was down are simply
+      lost for B's users.
+    status: { ws2: down }
+    badges:
+      ws2: { text: restarting, tone: bad }
+      bus: { text: "no subscriber → dropped", tone: bad }
+    flows:
+      - { edge: chat-bus, dots: 2 }
+      - { edge: bus-ws1, dots: 2 }
+    changes:
+      - "! Lightweight pub/sub keeps no history"
+
+  - title: Save first, then publish
+    kind: technique
+    body: >-
+      Treat pub/sub as a fast **doorbell**, not the record. Store the message in the database first, then
+      publish. When a client reconnects, it asks for everything after the last message id it saw, so
+      nothing is lost even if a live delivery was.
+    add: [db]
+    status: {}
+    badges:
+      db: { text: "msg 9,001 stored", tone: good }
+      ws2: "reconnected → fetch after 8,990"
+    flows:
+      - { edge: chat-db, dots: 2, tone: good }
+      - { edge: chat-bus, dots: 2 }
+      - { edge: bus-ws1, dots: 1 }
+      - { edge: bus-ws2, dots: 1 }
+    changes:
+      - "+ Durable store is the source of truth"
+      - "+ Clients catch up from their last id"
+
+  - title: Durable subscriptions
+    kind: technique
+    body: >-
+      Some subscribers must not miss anything, such as the service sending push notifications to offline
+      users. A **durable** pub/sub (Google Pub/Sub, SNS with SQS, Kafka consumer groups) keeps each message
+      for each subscription until that subscriber **acknowledges** it, and redelivers otherwise.
+    add: [topic, notif]
+    badges:
+      topic: { text: "held until ack", tone: good }
+      notif: "push to offline members"
+    flows:
+      - { edge: chat-topic, dots: 2 }
+      - { edge: topic-notif, dots: 2 }
+    changes:
+      - "+ Durable topic for must-deliver consumers"
+      - "# At-least-once: dedupe on message id"
+
+  - title: Pub/sub or a work queue?
+    kind: tradeoff
+    body: >-
+      In pub/sub **every subscriber** gets every message: good for broadcasting events. In a work queue
+      **one worker** takes each message: good for spreading jobs. Durable systems often combine them:
+      each subscription is itself a queue that several workers share.
+    flows:
+      - { edge: bus-ws1, dots: 2 }
+      - { edge: bus-ws2, dots: 2 }
+      - { edge: topic-notif, dots: 1 }
+    changes:
+      - "# Pub/sub: copy per subscriber"
+      - "# Queue: one consumer per message"
+
+  - title: "Case: a channel with 5 million subscribers"
+    kind: case
+    body: >-
+      A live sports channel has 5 million listeners. Sending each update as 5 million individual
+      deliveries overloads the bus. Fan out in **tiers** (the bus delivers to a few hundred socket
+      servers, and each server writes to its own thousands of connections), batch updates, or let clients
+      pull the latest score at intervals.
+    status: { bus: hot }
+    badges:
+      bus: { text: "5M subscribers", tone: warn }
+      ws1: "1 copy → 25k sockets"
+    flows:
+      - { edge: chat-bus, dots: 1 }
+      - { edge: bus-ws1, dots: 1, tone: good }
+      - { edge: bus-ws2, dots: 1, tone: good }
+    changes:
+      - "+ Tiered fan-out: per server, not per user"
+
+  - title: Recap
+    kind: recap
+    body: >-
+      Pub/sub broadcasts messages by channel without coupling publishers to subscribers. Lightweight
+      pub/sub is fast but lossy, so persist first and let clients catch up; use durable subscriptions for
+      consumers that must not miss anything; and fan out in tiers for huge channels.
+    status: {}
+    flows:
+      - { edge: chat-db, dots: 1 }
+      - { edge: chat-bus, dots: 2 }
+      - { edge: bus-ws1, dots: 1 }
+      - { edge: bus-ws2, dots: 1 }
+      - { edge: topic-notif, dots: 1 }
+    changes:
+      - "= Live delivery + durable record + reliable notifications"
+
+takeaways:
+  - "Pub/sub: publish to a **channel**; **every subscriber** gets a copy."
+  - "**Fire-and-forget** pub/sub (Redis) drops messages for absent subscribers."
+  - "**Persist first**, then publish; clients catch up from their last id."
+  - "**Durable subscriptions** keep messages until acked; consumers dedupe."
+  - Huge channels need **tiered** fan-out or pull.
+
+quiz:
+  - q: A socket server restarts and misses Redis pub/sub messages. How do its users get them?
+    options:
+      - Redis replays them
+      - Clients reconnect and fetch messages after their last seen id from the database
+      - They are lost forever
+      - The publisher resends everything
+    answer: 1
+    why: Redis pub/sub keeps nothing, so the durable store must be the source of truth for catch-up.
+  - q: What is the key difference between pub/sub and a work queue?
+    options:
+      - Pub/sub is faster
+      - Pub/sub gives every subscriber a copy; a queue gives each message to one worker
+      - Queues cannot persist messages
+      - Pub/sub needs a database
+    answer: 1
+    why: Broadcasting versus distributing work is the main design choice.
+  - q: The notification service must never miss a message, even if it is down for an hour. What should it use?
+    options:
+      [
+        Redis pub/sub,
+        A durable subscription that holds messages until ack,
+        Polling the chat API,
+        A WebSocket,
+      ]
+    answer: 1
+    why: Durable subscriptions retain messages per subscriber until they are acknowledged.
+
+interview:
+  ask:
+    - Must every subscriber receive every message, even after downtime?
+    - How many subscribers per channel, at most?
+    - Is ordering within a channel required?
+  say:
+    - "Messages are written to the database first, then published on Redis channel room:{id} to the socket servers holding that room."
+    - "Clients reconnect with their last message id and fetch the gap from storage."
+    - "Notifications use a durable subscription, so offline users still get pushes."
+  followUps:
+    - q: How do socket servers know which channels to subscribe to?
+      a: A server subscribes to a room's channel when its first member connects and unsubscribes when the last leaves, so each server only receives traffic for rooms it serves.
+    - q: How do you scale Redis pub/sub?
+      a: Shard channels across Redis nodes (Redis Cluster or sharded pub/sub), and keep messages small. For very large or durable fan-out, use a log-based system instead.
+    - q: Is ordering guaranteed?
+      a: Within one channel from one publisher, usually yes; across publishers or partitions, no. Use per-room sequence numbers so clients can reorder or detect gaps.
+  redFlags:
+    - Using Redis pub/sub as the only copy of a message.
+    - Assuming offline subscribers will get messages later.
+    - One delivery per user for very large channels.
+  numbers:
+    - A single socket server typically holds tens of thousands of connections.

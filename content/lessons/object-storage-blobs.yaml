@@ -1,0 +1,238 @@
+title: Object storage for files
+hook: Keep bytes in a bucket and facts in a database, and never pipe uploads through your servers.
+minutes: 9
+learn:
+  - Why app servers should not store or relay files
+  - Presigned URLs for direct uploads
+  - Metadata in a database, bytes in the bucket
+  - Multipart uploads, processing events and CDN delivery
+  - Lifecycle rules and orphaned uploads
+
+diagram:
+  nodes:
+    - { id: phone, type: mobile_client, label: Phone, sub: uploading a video, x: 0, y: 1 }
+    - { id: api, type: service, label: Upload API, x: 1, y: 0 }
+    - { id: bucket, type: object_storage, label: Bucket, sub: object storage, x: 2, y: 1 }
+    - { id: db, type: sql_db, label: Media DB, sub: metadata, x: 1, y: 2.2 }
+    - { id: worker, type: worker, label: Transcoder, sub: thumbnails · formats, x: 2, y: 2.2 }
+    - { id: cdn, type: cdn, label: CDN, x: 3, y: 1 }
+    - { id: viewers, type: web_client, label: Viewers, x: 3, y: 0 }
+  edges:
+    - { id: phone-api, from: phone, to: api, label: request upload }
+    - { id: api-bucket, from: api, to: bucket, label: relays bytes, manual: true }
+    - { id: phone-bucket, from: phone, to: bucket, label: PUT to presigned URL, manual: true }
+    - { id: api-db, from: api, to: db, label: metadata, manual: true }
+    - { id: bucket-worker, from: bucket, to: worker, label: object created, async: true }
+    - { id: cdn-bucket, from: cdn, to: bucket, label: origin }
+    - { id: viewers-cdn, from: viewers, to: cdn }
+
+steps:
+  - title: Uploads through the app server
+    kind: setup
+    body: >-
+      The first version accepts uploads on the API: the phone sends a 300 MB video to the app server,
+      which writes it on to storage. Every byte passes through your servers, tying up connections and
+      memory for minutes per upload.
+    add: [phone, api, bucket, api-bucket]
+    status: { api: hot }
+    badges:
+      api: { text: "300 MB × 500 uploads", tone: bad }
+    flows:
+      - { edge: phone-api, dots: 5, speed: slow, tone: warn }
+      - { edge: api-bucket, dots: 5, speed: slow, tone: warn }
+    changes:
+      - "! App servers relay every byte"
+
+  - title: What object storage is
+    kind: technique
+    body: >-
+      Object storage (S3, GCS, Azure Blob) stores files as **objects** under keys in a **bucket**,
+      over HTTP. It is effectively unlimited, very durable (copies across zones), and cheap per GB.
+      It is not a filesystem or a database: you put and get whole objects by key.
+    status: {}
+    badges:
+      bucket: { text: "videos/u42/abc.mp4", tone: good }
+    flows:
+      - { edge: api-bucket, dots: 2 }
+    changes:
+      - "# Flat keys, whole-object PUT/GET"
+      - "= Durable, cheap, unlimited"
+
+  - title: Upload straight to the bucket
+    kind: technique
+    body: >-
+      The phone asks the API for permission. The API checks the user and returns a **presigned
+      URL**: a link that allows one PUT to one key for a few minutes. The phone uploads directly to
+      the bucket; the bytes never touch your servers.
+    remove: [api-bucket]
+    add: [phone-bucket]
+    badges:
+      api: { text: "returns presigned URL (15 min)", tone: good }
+    flows:
+      - { edge: phone-api, dots: 1 }
+      - { edge: phone-api, dots: 1, back: true, tone: good }
+      - { edge: phone-bucket, dots: 4, speed: slow }
+    changes:
+      - "+ Presigned URL scoped to one key, short expiry"
+      - "= API handles a tiny request, not 300 MB"
+
+  - title: Bytes in the bucket, facts in a database
+    kind: technique
+    body: >-
+      Listing and searching a bucket is slow and limited. Keep a **metadata row** per file in a
+      database: key, owner, size, type, status, created time. Your app queries the database ("my
+      videos, newest first") and only goes to the bucket for the bytes.
+    add: [db, api-db]
+    badges:
+      db: "id · owner · key · size · status"
+    flows:
+      - { edge: api-db, dots: 2 }
+      - { edge: phone-bucket, dots: 2, speed: slow }
+    changes:
+      - "+ Metadata table, queried by the app"
+      - "# Never list the bucket to render a page"
+
+  - title: "Case: a 2 GB video on a shaky connection"
+    kind: case
+    body: >-
+      One request for 2 GB over mobile data will fail halfway and start over. **Multipart upload**
+      splits the file into parts (say 10 MB), uploads them in parallel, retries only failed parts,
+      and completes when all are in. Uploads become resumable.
+    badges:
+      phone: { text: "part 87 / 200 retrying", tone: warn }
+      bucket: "parts 1–86 ✓"
+    flows:
+      - { edge: phone-bucket, dots: 5, tone: warn }
+    changes:
+      - "+ Multipart: parallel, resumable parts"
+
+  - title: Process after upload
+    kind: technique
+    body: >-
+      When the object lands, the bucket emits an **event**. A worker picks it up, creates thumbnails
+      and smaller video formats, writes them back to the bucket, and marks the metadata row ready. The
+      upload path stays fast; heavy work happens in the background.
+    add: [worker]
+    badges:
+      worker: { text: 1080p · 480p · thumbnail, tone: good }
+    flows:
+      - { edge: bucket-worker, dots: 2 }
+      - { edge: bucket-worker, dots: 1, back: true, tone: good }
+    changes:
+      - "+ Event-driven processing"
+      - "~ status: uploaded → ready"
+
+  - title: Serve through a CDN
+    kind: technique
+    body: >-
+      Viewers should not download from the bucket directly: it is far away from most of them and
+      bucket egress is expensive. Put a **CDN** in front with the bucket as its origin. Private
+      videos use short-lived signed URLs.
+    add: [cdn, viewers]
+    flows:
+      - { edge: viewers-cdn, dots: 4, tone: good }
+      - { edge: cdn-bucket, dots: 1, speed: slow }
+    badges:
+      cdn: { text: hit ratio 97%, tone: good }
+    changes:
+      - "+ CDN with the bucket as origin"
+      - "= Low latency, lower egress bill"
+
+  - title: Lifecycle rules
+    kind: technique
+    body: >-
+      Storage only grows. **Lifecycle rules** move objects nobody has touched in 90 days to a cheaper
+      tier, delete temporary files after a day, and clean up multipart uploads that never finished.
+    badges:
+      bucket: { text: "90 d → cold tier · 1 d → delete tmp/", tone: good }
+    flows:
+      - { edge: viewers-cdn, dots: 2, tone: good }
+    changes:
+      - "+ Tiering and expiry by rule"
+
+  - title: "Case: files without rows, rows without files"
+    kind: case
+    body: >-
+      The upload finished but the app crashed before updating the database, or the row says
+      "uploaded" but the file never arrived. Create the row **first** as `pending`, flip it to
+      `uploaded` from the bucket's event, and run a cleanup job that deletes old pending rows and
+      orphaned objects.
+    status: { db: focus }
+    badges:
+      db: { text: "pending → uploaded (from event)", tone: warn }
+    flows:
+      - { edge: api-db, dots: 1 }
+      - { edge: bucket-worker, dots: 1 }
+    changes:
+      - "+ Row created as pending before upload"
+      - "+ Event confirms; cleanup job reconciles"
+
+  - title: Recap
+    kind: recap
+    body: >-
+      Store files in object storage, upload directly with presigned URLs (multipart for big files),
+      keep metadata in a database, process on upload events, serve through a CDN, and let lifecycle
+      rules and a reconciliation job keep things tidy.
+    status: {}
+    flows:
+      - { edge: phone-api, dots: 1 }
+      - { edge: phone-bucket, dots: 2 }
+      - { edge: bucket-worker, dots: 1 }
+      - { edge: viewers-cdn, dots: 3, tone: good }
+    changes:
+      - "= Servers handle requests, not bytes"
+
+takeaways:
+  - "**Object storage** holds files by key; durable, cheap, not a database."
+  - Upload directly with **presigned URLs**; use **multipart** for large files.
+  - Keep **metadata** in a database; never list the bucket to render pages.
+  - Process on **upload events**; serve through a **CDN**.
+  - "**Lifecycle rules** for cost; a **pending** row plus cleanup avoids orphans."
+
+quiz:
+  - q: Why use presigned URLs for uploads?
+    options:
+      - They compress files
+      - Clients upload directly to storage, so bytes skip your servers while access stays controlled
+      - They make files public
+      - They are required by S3
+    answer: 1
+    why: The API only signs a short-lived permission; the heavy transfer goes straight to the bucket.
+  - q: A page shows a user's 20 newest photos. Where does the list come from?
+    options: [Listing the bucket, A metadata table in the database, The CDN, The client's cache]
+    answer: 1
+    why: Buckets are not built for queries. The database holds keys and attributes and can sort and filter.
+  - q: Uploads of large files keep failing on mobile networks. What helps most?
+    options: [A bigger server, Multipart uploads with per-part retries, A longer timeout, Gzip]
+    answer: 1
+    why: Parts can be retried individually and uploaded in parallel, so a failure costs one part, not the whole file.
+  - q: Video downloads are getting expensive. What is the usual fix?
+    options:
+      [Serve from app servers, A CDN in front of the bucket, Smaller buckets, Replicate the bucket]
+    answer: 1
+    why: The CDN serves most bytes from edge caches, reducing both latency and egress from the bucket.
+
+interview:
+  ask:
+    - How large are files, and how many uploads per day?
+    - Are files public, private or paid?
+    - What processing happens after upload?
+    - How long are files kept?
+  say:
+    - "Clients get a presigned URL and upload straight to S3, multipart for anything over 100 MB."
+    - "The metadata row is created as pending and flipped to ready by the bucket's event after processing."
+    - "Playback goes through the CDN with signed URLs; the bucket is only the origin."
+  followUps:
+    - q: How do you stop users uploading huge or wrong files?
+      a: Sign the URL with a size limit and content type, check the object after upload in the processing step, and reject or delete anything that fails.
+    - q: How do you handle duplicate uploads of the same file?
+      a: Hash the content and store objects by hash, keeping a reference count in metadata, so identical files are stored once.
+    - q: Is object storage strongly consistent?
+      a: Major providers now give read-after-write consistency for new objects and overwrites, but listings and cross-region copies can still lag, which is another reason to keep your own metadata.
+  redFlags:
+    - Storing uploads on app server disks.
+    - Relaying large uploads through the API.
+    - Using bucket listings as a database.
+  numbers:
+    - Multipart parts are typically 5–100 MB.
+    - Object stores are designed for 11 nines (99.999999999%) durability.

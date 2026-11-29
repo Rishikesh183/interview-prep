@@ -1,0 +1,236 @@
+title: Generating unique IDs
+hook: One counter in one database is simple, until there are fifty databases.
+minutes: 8
+learn:
+  - Why auto-increment stops working at scale
+  - UUID v4 versus time-ordered UUID v7
+  - Snowflake-style 64-bit IDs
+  - Clocks, machine IDs and ID ranges
+  - Short, unguessable codes
+
+diagram:
+  nodes:
+    - { id: s1, type: service, label: Order service 1, x: 0, y: 0 }
+    - { id: s2, type: service, label: Order service 2, x: 0, y: 1 }
+    - { id: s3, type: service, label: Order service 3, x: 0, y: 2 }
+    - { id: db, type: sql_db, label: Orders DB, sub: auto-increment, x: 2, y: 1 }
+    - { id: shard2, type: sql_db, label: Orders shard 2, x: 2, y: 2.2 }
+    - { id: coord, type: coordination, label: Coordinator, sub: leases machine IDs, x: 1, y: -0.6 }
+    - { id: tickets, type: id_generator, label: Ticket server, sub: hands out ranges, x: 1, y: 3.2 }
+  edges:
+    - { id: s1-db, from: s1, to: db }
+    - { id: s2-db, from: s2, to: db }
+    - { id: s3-db, from: s3, to: db }
+    - { id: s3-shard2, from: s3, to: shard2, manual: true }
+    - { id: s1-coord, from: s1, to: coord, label: lease worker id, async: true }
+    - { id: s2-coord, from: s2, to: coord, async: true }
+    - { id: s3-tickets, from: s3, to: tickets, label: "next 1,000 ids", manual: true }
+
+steps:
+  - title: Let the database count
+    kind: setup
+    body: >-
+      Every new order row gets the next number from the database's auto-increment column: 1041,
+      1042, 1043. It is simple, compact, ordered, and unique, as long as there is exactly one
+      database handing them out.
+    add: [s1, s2, s3, db]
+    badges:
+      db: { text: "next id: 1043", tone: good }
+    flows:
+      - { edge: s1-db, dots: 1 }
+      - { edge: s2-db, dots: 1 }
+      - { edge: s3-db, dots: 1 }
+    changes:
+      - "+ Auto-increment primary key"
+
+  - title: Many databases, many counters
+    kind: problem
+    body: >-
+      Orders are sharded. Each shard has its own counter, so both shards create order 1043. A single
+      central counter avoids that but every insert in the company now waits on it, and it is a single
+      point of failure. Sequential numbers also leak business volume: order 1043 today, 1100 tomorrow.
+    add: [shard2, s3-shard2]
+    status: { db: hot, shard2: hot }
+    badges:
+      db: { text: "order 1043", tone: bad }
+      shard2: { text: "order 1043", tone: bad }
+    flows:
+      - { edge: s1-db, dots: 2 }
+      - { edge: s3-shard2, dots: 2 }
+    changes:
+      - "! Per-shard counters collide"
+      - "! A central counter is a bottleneck and leaks volume"
+
+  - title: "UUID v4: random, no coordination"
+    kind: technique
+    body: >-
+      A **UUID v4** is 122 random bits. Any service can make one with no coordination, and collisions
+      are effectively impossible. The costs: 16 bytes instead of 8, ugly in URLs, and **random order**,
+      so inserts land all over a B-tree index, which hurts write speed and cache locality.
+    status: {}
+    badges:
+      s1: "3f6c…-…-…-9a1e"
+      db: { text: random inserts scatter the index, tone: warn }
+    flows:
+      - { edge: s1-db, dots: 2 }
+      - { edge: s3-shard2, dots: 2 }
+    changes:
+      - "+ No coordination needed"
+      - "! 128 bits, unordered"
+
+  - title: Time-ordered IDs
+    kind: technique
+    body: >-
+      **UUID v7** (and ULID) put a millisecond timestamp in front of random bits. IDs still need no
+      coordination, but they are **roughly sorted by creation time**, so new rows append to the end
+      of the index and "newest first" is just ordering by ID.
+    badges:
+      s1: "0190a3…(time) + random"
+      db: { text: appends at the end of the index, tone: good }
+    flows:
+      - { edge: s1-db, dots: 2, tone: good }
+      - { edge: s2-db, dots: 2, tone: good }
+    changes:
+      - "+ Timestamp prefix: sortable and index-friendly"
+
+  - title: Snowflake IDs in 64 bits
+    kind: technique
+    body: >-
+      A **Snowflake**-style ID packs three parts into one 64-bit number: about **41 bits** of
+      milliseconds since an epoch, **10 bits** of machine ID, and a **12-bit** sequence that counts
+      within the same millisecond. Each machine can mint about 4,096 IDs per millisecond, sorted by
+      time, with no network call.
+    badges:
+      s1: "time | machine 7 | seq 12"
+      s2: "time | machine 8 | seq 0"
+    flows:
+      - { edge: s1-db, dots: 2, tone: good }
+      - { edge: s2-db, dots: 2, tone: good }
+      - { edge: s3-shard2, dots: 2, tone: good }
+    metrics:
+      - { label: per machine, value: "4,096 / ms", tone: good }
+    changes:
+      - "+ 41 time | 10 machine | 12 sequence bits"
+      - "= Fits a BIGINT, sortable, local"
+
+  - title: "Case: clocks and machine IDs"
+    kind: case
+    body: >-
+      Two machines with the same machine ID will collide, so assign IDs from a **coordinator** (a
+      lease in etcd or ZooKeeper) rather than by hand. And if a clock jumps **backwards** after a time
+      sync, a machine could reissue old IDs: detect it and wait (or refuse) until the clock passes the
+      last timestamp used.
+    add: [coord]
+    status: { coord: focus }
+    badges:
+      s2: { text: "clock went back 5 ms → wait", tone: warn }
+      coord: "worker ids 7, 8, 9 leased"
+    flows:
+      - { edge: s1-coord, dots: 1 }
+      - { edge: s2-coord, dots: 1 }
+    changes:
+      - "+ Machine IDs leased from a coordinator"
+      - "! Never mint IDs while the clock is behind"
+
+  - title: Hand out ranges
+    kind: technique
+    body: >-
+      Another approach: a **ticket server** hands each service a block of IDs (say 1,000 at a time).
+      The service uses them locally and asks for more when it runs low. One network call per thousand
+      IDs, plain integers, but a crashed service leaves a gap and IDs are only loosely ordered.
+    add: [tickets, s3-tickets]
+    status: {}
+    badges:
+      s3: { text: "using 52,001 – 53,000", tone: good }
+    flows:
+      - { edge: s3-tickets, dots: 1, speed: slow }
+      - { edge: s3-shard2, dots: 3 }
+    changes:
+      - "+ Block allocation from a ticket server"
+      - "# Gaps on crash; loosely ordered"
+
+  - title: Short, unguessable codes
+    kind: technique
+    body: >-
+      For URLs and share links, encode the number in **base62** (0-9, a-z, A-Z): 7 characters cover
+      62⁷ ≈ 3.5 trillion values. If sequential codes would let people enumerate links, shuffle the
+      number with a reversible permutation or encryption before encoding, or use random codes with a
+      uniqueness check.
+    badges:
+      s1: "id 125,000,001 → aZ3kP9x"
+    flows:
+      - { edge: s1-db, dots: 2 }
+    changes:
+      - "+ base62: 7 chars ≈ 3.5 trillion codes"
+      - "# Shuffle if guessability matters"
+
+  - title: Recap
+    kind: recap
+    body: >-
+      Auto-increment is fine for one database. At scale, use IDs that need no central counter: UUID
+      v7 or Snowflake for sortable IDs, UUID v4 when order does not matter, ranges for compact integers.
+      Guard clocks and machine IDs, and encode or shuffle for public codes.
+    flows:
+      - { edge: s1-db, dots: 1, tone: good }
+      - { edge: s2-db, dots: 1, tone: good }
+      - { edge: s3-shard2, dots: 1, tone: good }
+    changes:
+      - "= Unique IDs with no hot counter"
+
+takeaways:
+  - "**Auto-increment** breaks across shards and leaks volume."
+  - "**UUID v4**: no coordination but random; **UUID v7/ULID**: time-ordered and index-friendly."
+  - "**Snowflake**: 64-bit time + machine + sequence, ~4k IDs per ms per machine."
+  - Lease **machine IDs** and handle **clocks going backwards**.
+  - "**Base62** makes short codes; shuffle if they must not be guessable."
+
+quiz:
+  - q: Why do random UUID v4 primary keys slow down inserts in a B-tree?
+    options:
+      - They are not unique
+      - New rows land at random places in the index instead of appending
+      - They need a network call
+      - They are too short
+    answer: 1
+    why: Random keys touch random index pages, causing more page splits and cache misses than append-only keys.
+  - q: In a Snowflake ID, what stops two machines from generating the same ID in the same millisecond?
+    options: [The timestamp, The machine ID bits, The random suffix, The database]
+    answer: 1
+    why: Each machine has a unique machine ID, so IDs from different machines differ even at the same time and sequence.
+  - q: A server's clock jumps back 10 ms. What should its Snowflake generator do?
+    options:
+      - Keep going
+      - Wait until the clock passes the last timestamp it used
+      - Reset the sequence to 0
+      - Use a random machine ID
+    answer: 1
+    why: Continuing could reuse timestamps and sequences already issued, creating duplicates.
+  - q: How many values do 7 base62 characters represent?
+    options: [About 62 million, About 3.5 billion, About 3.5 trillion, About 62 trillion]
+    answer: 2
+    why: 62⁷ ≈ 3.52 × 10¹², enough for trillions of short links.
+
+interview:
+  ask:
+    - Do IDs need to be sortable by time?
+    - Are they exposed publicly (URLs) or internal only?
+    - How many IDs per second, across how many services?
+    - Is 64 bits required, or is 128 fine?
+  say:
+    - "Order IDs are Snowflake-style 64-bit: timestamp, a machine ID leased from etcd, and a per-millisecond sequence."
+    - "They're time-sortable, so 'latest orders' is ORDER BY id, and inserts append to the index."
+    - "Public short codes are the ID run through a reversible shuffle and base62-encoded to 7 characters."
+  followUps:
+    - q: Why not just use UUID v4 everywhere?
+      a: It is fine when order doesn't matter, but it is twice the size, random inserts hurt index locality, and you lose time ordering. UUID v7 keeps the no-coordination benefit with ordering.
+    - q: What if you need strictly increasing IDs across the whole system?
+      a: That requires a single sequencer or consensus, which limits throughput. Most systems accept roughly time-ordered IDs instead.
+    - q: How do you assign machine IDs in Kubernetes where pods come and go?
+      a: Each pod leases a free worker ID from a coordinator at startup and renews it; on shutdown or lease expiry the ID returns to the pool.
+  redFlags:
+    - One central auto-increment for a sharded system.
+    - Ignoring clock skew in time-based IDs.
+    - Sequential public IDs where enumeration is a problem.
+  numbers:
+    - "Snowflake: 41 bits time (~69 years), 10 bits machine (1,024), 12 bits sequence (4,096/ms)."
+    - 62⁷ ≈ 3.5 trillion; 62⁶ ≈ 57 billion.

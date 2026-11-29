@@ -1,0 +1,231 @@
+title: Idempotency
+hook: Networks fail after the work is done. Make "do it again" safe, and retries stop being scary.
+minutes: 9
+learn:
+  - Why timeouts make duplicates inevitable
+  - Which operations are naturally idempotent
+  - Idempotency keys and how to store them
+  - Racing duplicates and unique constraints
+  - Passing keys downstream and deduplicating messages
+
+diagram:
+  nodes:
+    - { id: phone, type: mobile_client, label: Phone, sub: "Pay ₹1,499", x: 0, y: 1 }
+    - { id: api, type: service, label: Payments API, x: 1, y: 1 }
+    - { id: db, type: sql_db, label: Payments DB, sub: unique(idem_key), x: 2, y: 2 }
+    - { id: psp, type: external_service, label: Card processor, x: 2, y: 0 }
+    - { id: queue, type: message_queue, label: Events, x: 3, y: 1 }
+    - { id: consumer, type: worker, label: Receipt worker, sub: dedupe table, x: 3, y: 2 }
+  edges:
+    - { id: phone-api, from: phone, to: api, label: POST /payments }
+    - { id: api-db, from: api, to: db }
+    - { id: api-psp, from: api, to: psp, label: charge }
+    - { id: db-queue, from: db, to: queue, label: PaymentSucceeded, async: true, manual: true }
+    - { id: queue-consumer, from: queue, to: consumer, async: true }
+
+steps:
+  - title: Tap "Pay"
+    kind: setup
+    body: >-
+      The phone sends `POST /payments`. The API charges the card through the processor, saves the
+      payment, and replies. On a good network this happens once and everyone is happy.
+    add: [phone, api, db, psp]
+    flows:
+      - { edge: phone-api, dots: 1 }
+      - { edge: api-psp, dots: 1 }
+      - { edge: api-db, dots: 1 }
+    changes:
+      - "+ One request, one charge"
+
+  - title: The response gets lost
+    kind: problem
+    body: >-
+      The charge succeeds, but the phone goes into a lift and never sees the reply. From the phone's
+      point of view the request **timed out**: it cannot tell "failed" from "succeeded but the answer
+      was lost". So it retries, and the customer is charged twice.
+    status: { psp: hot }
+    badges:
+      psp: { text: charged twice, tone: bad }
+      phone: { text: timeout → retry, tone: warn }
+    flows:
+      - { edge: phone-api, dots: 2, tone: warn }
+      - { edge: api-psp, dots: 2, tone: bad }
+    changes:
+      - "! Timeout ≠ failure; retries create duplicates"
+    tip: With retries, every operation runs "at least once". Make that safe.
+
+  - title: Some operations are safe to repeat
+    kind: insight
+    body: >-
+      "Set the avatar to X" gives the same result however many times it runs; "add ₹1,499" does not.
+      HTTP GET, PUT and DELETE are meant to be **idempotent**; POST is not. Where you can, express
+      changes as **set to a value** rather than **change by an amount**.
+    status: {}
+    badges:
+      api: "PUT avatar = X ✓ · POST charge ✗"
+    flows:
+      - { edge: phone-api, dots: 1 }
+    changes:
+      - "# Idempotent: repeating has the same effect as once"
+
+  - title: An idempotency key per action
+    kind: technique
+    body: >-
+      When the user taps Pay, the app creates a unique **idempotency key** for that one action and
+      sends it with the request and every retry of it. The server uses the key to recognise "I have
+      seen this exact action before".
+    badges:
+      phone: { text: "Idempotency-Key: 8d2f…", tone: good }
+    flows:
+      - { edge: phone-api, dots: 2, tone: good }
+    changes:
+      - "+ Client generates one key per user action"
+      - "# Same key on every retry"
+
+  - title: Store the key with the result
+    kind: technique
+    body: >-
+      On the first request, the API **inserts the key first** (status `in_progress`), protected by a
+      unique constraint, then charges, then saves the result against the key. A retry finds the key and
+      gets the **stored response** back, without charging again.
+    badges:
+      db: { text: "8d2f → 201 · payment p_91", tone: good }
+      api: "seen 8d2f → replay response"
+    flows:
+      - { edge: phone-api, dots: 2 }
+      - { edge: api-db, dots: 2, tone: good }
+    changes:
+      - "+ key → (status, response) with unique constraint"
+      - "= Retry returns the first result"
+
+  - title: "Case: the double tap"
+    kind: case
+    body: >-
+      The user taps twice; two requests with the same key arrive in the same millisecond. A "check then
+      insert" in code lets both through. The database's **unique constraint** does not: one insert wins,
+      the other fails and can wait for and return the winner's result, or reply 409 "in progress".
+    status: { db: focus }
+    badges:
+      db: { text: "2nd insert → unique violation", tone: good }
+    flows:
+      - { edge: phone-api, dots: 2, speed: fast, tone: warn }
+      - { edge: api-db, dots: 2, speed: fast }
+    changes:
+      - "! Check-then-insert races"
+      - "+ Let the unique constraint decide"
+
+  - title: Pass the key downstream
+    kind: technique
+    body: >-
+      Your API is safe, but your own call to the card processor can also time out. Send the processor
+      **its** idempotency key (derived from yours), so retrying the charge cannot create a second charge
+      there either. Every hop that has side effects needs its own protection.
+    status: {}
+    badges:
+      psp: { text: "Idempotency-Key: 8d2f-charge", tone: good }
+    flows:
+      - { edge: api-psp, dots: 2, tone: good }
+    changes:
+      - "+ Downstream calls carry their own keys"
+
+  - title: Messages arrive twice too
+    kind: technique
+    body: >-
+      After payment, an event goes to a queue and a worker emails the receipt. Queues deliver **at least
+      once**, so the worker records each `event_id` in a **dedupe table in the same transaction** as its
+      effect, and skips ids it has seen.
+    add: [queue, consumer, db-queue]
+    badges:
+      consumer: { text: "seen evt_77 → skip", tone: good }
+    flows:
+      - { edge: db-queue, dots: 1 }
+      - { edge: queue-consumer, dots: 2 }
+    changes:
+      - "+ Consumers dedupe by event id"
+
+  - title: Keys are not free
+    kind: tradeoff
+    body: >-
+      Keys must be stored and expired (say after 24 hours), scoped to the user so one user's key cannot
+      replay another's response, and the stored response must match the first one exactly, including
+      errors. A retry with the same key but a **different body** should be rejected.
+    badges:
+      db: "TTL 24 h · scoped to user"
+    flows:
+      - { edge: api-db, dots: 1 }
+    changes:
+      - "# Expire keys; scope per user; reject mismatched bodies"
+
+  - title: Recap
+    kind: recap
+    body: >-
+      Timeouts make retries inevitable, so design every side effect to be safe to repeat. Use
+      idempotency keys stored atomically with a unique constraint, return stored results, pass keys to
+      downstream services, and dedupe messages by event id.
+    flows:
+      - { edge: phone-api, dots: 2, tone: good }
+      - { edge: api-db, dots: 1 }
+      - { edge: api-psp, dots: 1, tone: good }
+      - { edge: queue-consumer, dots: 1 }
+    changes:
+      - "= Retries are safe end to end"
+
+takeaways:
+  - A **timeout** cannot tell failure from lost success; retries make work **at least once**.
+  - Prefer **set-to-value** operations; GET, PUT and DELETE are idempotent, POST is not.
+  - "**Idempotency key** per action, stored with the result; retries get the stored response."
+  - A **unique constraint** settles racing duplicates; check-then-insert does not.
+  - Pass keys **downstream**; **dedupe** queue messages by event id.
+
+quiz:
+  - q: A client times out on POST /orders. What does it know?
+    options:
+      - The order failed
+      - The order succeeded
+      - Nothing certain; it may or may not have succeeded
+      - The server crashed
+    answer: 2
+    why: The request might have completed with the response lost, so the client must retry safely.
+  - q: Two identical requests with the same key arrive simultaneously. What reliably prevents double processing?
+    options:
+      - Checking for the key in code before inserting
+      - A unique constraint on the key in the database
+      - A short sleep
+      - Logging
+    answer: 1
+    why: Both requests can pass an application check at once; only the database constraint is atomic.
+  - q: Which operation is naturally idempotent?
+    options: [balance = balance + 100, "SET status = 'shipped'", Append a log line, Send an email]
+    answer: 1
+    why: Setting a value to the same thing again has no further effect.
+  - q: A queue redelivers a message. How does the consumer avoid sending two receipts?
+    options:
+      - Ack faster
+      - Record the event id in a dedupe table in the same transaction as the effect
+      - Use a bigger queue
+      - Ignore all redeliveries
+    answer: 1
+    why: Recording the id atomically with the effect means a second delivery finds it and skips.
+
+interview:
+  ask:
+    - Which calls have side effects that would hurt if repeated (charges, emails, stock)?
+    - Do clients retry automatically?
+    - Do we call external services with side effects?
+  say:
+    - "POST /payments takes an Idempotency-Key. We insert it first under a unique constraint, then charge, and store the response for 24 hours."
+    - "We pass a derived key to the card processor so our own retries can't double charge."
+    - "Consumers dedupe on event_id inside the same transaction as their write."
+  followUps:
+    - q: What do you return if a retry arrives while the first is still running?
+      a: Either wait briefly for it to finish and return its result, or return 409 / 202 "in progress" so the client retries later. Never start the work a second time.
+    - q: What if the server crashes after charging but before saving the result?
+      a: The key row says in_progress. On retry, check the processor using the same downstream key (it will say the charge exists), record the result, and return it. Reconciliation jobs catch anything left in progress.
+    - q: Where do you store keys at high volume?
+      a: In the same database as the effect when possible, so key and effect commit together. Otherwise a fast store with a TTL, accepting that the key write and the effect need careful ordering.
+  redFlags:
+    - Retrying payments without idempotency keys.
+    - Enforcing uniqueness only in application code.
+    - Assuming exactly-once delivery from a queue.
+  numbers:
+    - Idempotency keys are commonly kept for 24 hours.

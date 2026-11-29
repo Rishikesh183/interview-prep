@@ -1,0 +1,196 @@
+title: Fan-out on read
+hook: Store each post once and build the feed when someone opens it. Cheap writes, busy reads.
+minutes: 8
+learn:
+  - Building a feed at read time
+  - Per-author indexes and k-way merges
+  - Why read latency depends on how many you follow
+  - Caching author lists and bounding concurrency
+  - Stable cursors, and when pull beats push
+
+diagram:
+  nodes:
+    - { id: author, type: mobile_client, label: Author, sub: posts once, x: 3, y: 1 }
+    - { id: byauthor, type: nosql_kv, label: Posts by author, sub: "(author, time)", x: 2, y: 1 }
+    - { id: reader, type: web_client, label: Reader, sub: follows 200, x: 0, y: 1 }
+    - { id: feed, type: service, label: Feed service, sub: merges lists, x: 1, y: 1 }
+    - { id: follows, type: nosql_kv, label: Follows, x: 1, y: 2.2 }
+    - { id: cache, type: cache, label: Author cache, sub: recent ids, x: 2, y: -0.2 }
+  edges:
+    - { id: author-idx, from: author, to: byauthor, label: append }
+    - { id: reader-feed, from: reader, to: feed, label: open feed }
+    - { id: feed-follows, from: feed, to: follows, label: who do I follow? }
+    - { id: feed-idx, from: feed, to: byauthor, label: recent ids × 200 }
+    - { id: feed-cache, from: feed, to: cache, label: batched gets }
+
+steps:
+  - title: Writes stay cheap
+    kind: setup
+    body: >-
+      With **fan-out on read**, posting just appends to the author's own list, indexed by
+      `(author_id, created_at)`. One write per post, no matter how many followers the author has. A
+      celebrity's post costs the same as anyone else's.
+    add: [author, byauthor]
+    flows:
+      - { edge: author-idx, dots: 1 }
+    metrics:
+      - { label: writes per post, value: "1", tone: good }
+    changes:
+      - "+ Posts indexed per author, newest first"
+
+  - title: Build the feed on open
+    kind: technique
+    body: >-
+      When a reader opens the app, the feed service loads who they follow (say 200 accounts) and asks each
+      author's list for its most recent post ids.
+    add: [reader, feed, follows]
+    flows:
+      - { edge: reader-feed, dots: 1 }
+      - { edge: feed-follows, dots: 1 }
+      - { edge: feed-idx, dots: 5, speed: fast }
+    badges:
+      feed: "200 lists × 20 ids"
+    changes:
+      - "+ Gather recent ids from every followee"
+
+  - title: Merge sorted lists
+    kind: technique
+    body: >-
+      Each author's list is already sorted by time, so the service does a **k-way merge** with a heap:
+      repeatedly take the newest head among the 200 lists until it has 20 posts. 4,000 candidates, yet
+      no full sort, and it fetches more only if the page needs it.
+    badges:
+      feed: { text: "heap merge → top 20", tone: good }
+    flows:
+      - { edge: feed-idx, dots: 3 }
+      - { edge: reader-feed, dots: 2, back: true, tone: good }
+    changes:
+      - "~ k-way merge of sorted lists"
+
+  - title: Reads get slow and uneven
+    kind: problem
+    body: >-
+      Every feed open is 200 lookups, and the page waits for the **slowest**. Someone following 5,000
+      accounts makes 5,000. Latency now depends on the reader's follow count, and p99 is dominated by
+      stragglers and the privacy checks on thousands of candidates.
+    status: { feed: hot }
+    badges:
+      feed: { text: "5,000 follows → 5,000 lookups", tone: bad }
+    metrics:
+      - { label: p50, value: 80 ms }
+      - { label: p99, value: 900 ms, tone: bad }
+    flows:
+      - { edge: feed-idx, dots: 5, speed: slow, tone: bad }
+    changes:
+      - "! Read cost grows with follow count"
+
+  - title: Cache and batch
+    kind: technique
+    body: >-
+      Keep each author's recent post ids in a **cache** and fetch many authors in one **batched** request.
+      **Bound concurrency** so one heavy reader cannot open thousands of calls, and cap or specially handle
+      readers who follow huge numbers of accounts.
+    add: [cache]
+    status: {}
+    badges:
+      cache: { text: "hit 97% · MGET 100 keys", tone: good }
+    flows:
+      - { edge: feed-cache, dots: 3, tone: good }
+      - { edge: feed-idx, dots: 1 }
+    metrics:
+      - { label: p99, value: 180 ms, tone: good }
+    changes:
+      - "+ Cached author lists, batched lookups"
+
+  - title: Stable paging
+    kind: technique
+    body: >-
+      New posts keep arriving while the reader scrolls. Return an **opaque cursor** that records where the
+      page ended (for example, the last post's time and id), so the next page continues from exactly there
+      without duplicates or gaps.
+    badges:
+      reader: "next: cursor=t1714…|p88"
+    flows:
+      - { edge: reader-feed, dots: 2 }
+      - { edge: feed-cache, dots: 2 }
+    changes:
+      - "+ Opaque cursor with a stable boundary"
+
+  - title: When pull wins
+    kind: tradeoff
+    body: >-
+      Pull keeps writes tiny, stores no duplicate timelines, and shows fresh data. It wastes nothing on
+      inactive users and is perfect for **celebrity authors**. The price is read amplification and less
+      predictable latency, which is why large feeds mix it with push.
+    flows:
+      - { edge: author-idx, dots: 1, tone: good }
+      - { edge: feed-cache, dots: 2 }
+    changes:
+      - "# Pull: cheap writes, costly reads"
+      - "# Push: costly writes, cheap reads"
+
+  - title: Recap
+    kind: recap
+    body: >-
+      Fan-out on read stores posts once per author and merges followees' recent lists when a feed opens.
+      Use sorted per-author indexes, heap merges, cached and batched lookups, bounded concurrency and
+      opaque cursors, and use it where push would be wasteful.
+    flows:
+      - { edge: author-idx, dots: 1 }
+      - { edge: reader-feed, dots: 1 }
+      - { edge: feed-follows, dots: 1 }
+      - { edge: feed-cache, dots: 2, tone: good }
+    changes:
+      - "= One write per post, merged on read"
+
+takeaways:
+  - "**Fan-out on read**: one write per post; build the feed when it is opened."
+  - Per-author lists sorted by time allow a **k-way heap merge**.
+  - Read cost grows with **follow count**; p99 follows the slowest lookup.
+  - "**Cache** author lists, **batch** lookups, **bound** concurrency."
+  - Great for **celebrities** and inactive users; pair with push for most feeds.
+
+quiz:
+  - q: A reader follows 300 accounts and you load 20 recent ids from each. How many candidates before merging?
+    options: ["20", "300", "6,000", "60,000"]
+    answer: 2
+    why: 300 × 20 = 6,000 candidates for a 20-item page.
+  - q: Why does fan-out on read suit celebrity authors?
+    options:
+      - Their followers read less
+      - A post is written once, regardless of follower count
+      - It hides their posts
+      - It avoids caching
+    answer: 1
+    why: Write cost does not depend on followers, so 5 million followers cost nothing extra at post time.
+  - q: What is the main weakness of pure fan-out on read?
+    options:
+      - Posts get lost
+      - Read latency and cost grow with the number of accounts followed
+      - Writes are slow
+      - It needs a message queue
+    answer: 1
+    why: Every feed open performs work proportional to follows, and waits on the slowest lookup.
+
+interview:
+  ask:
+    - How many accounts does a typical and a heavy user follow?
+    - How often are feeds opened compared with posts written?
+    - Are there accounts with millions of followers?
+  say:
+    - "Posts are indexed by (author_id, created_at); the feed service merges recent ids from followees with a heap."
+    - "Author lists are cached and fetched with batched MGETs, with concurrency capped per request."
+    - "I'd use pull for celebrity authors and push for everyone else."
+  followUps:
+    - q: How do you paginate a merged feed?
+      a: Return a cursor holding the last item's (time, id) boundary; the next request merges again from posts older than that boundary.
+    - q: How do you keep p99 low?
+      a: Cache author lists, batch lookups, set per-call timeouts and return a slightly smaller page rather than wait for a straggler, and precompute for readers with enormous follow lists.
+    - q: What about a ranked (not chronological) feed?
+      a: Gather candidates the same way, then score them with a ranking model; cursors then need a snapshot id so paging is stable while scores change.
+  redFlags:
+    - Unbounded parallel calls per feed request.
+    - Offset paging over a merged, changing feed.
+    - Ignoring users who follow thousands of accounts.
+  numbers:
+    - Candidates per page = follows × ids fetched per author.

@@ -1,0 +1,270 @@
+title: Caching
+hook: Most reads ask for the same few things. Keep those in memory and the database can breathe.
+minutes: 9
+learn:
+  - Why a small cache absorbs most of the read load
+  - Cache-aside reads, and what happens on a miss
+  - How to invalidate on writes without racing
+  - Write-through versus write-back
+  - Stampedes, cache outages and how to size a cache
+
+diagram:
+  nodes:
+    - { id: users, type: web_client, label: Users, x: 0, y: 1 }
+    - { id: app, type: service, label: Product API, x: 1, y: 1 }
+    - { id: cache, type: cache, label: Redis cache, sub: in memory, x: 2, y: 0.2 }
+    - { id: db, type: sql_db, label: Database, sub: on disk, x: 2, y: 1.8 }
+  edges:
+    - { id: u-app, from: users, to: app, label: GET /product/42 }
+    - { id: app-db, from: app, to: db, label: SELECT }
+    - { id: app-cache, from: app, to: cache, label: GET / SET }
+
+steps:
+  - title: Every read hits the database
+    kind: setup
+    body: >-
+      A product page needs one database query. The database answers in about 20 ms from disk and
+      memory. Reads outnumber writes about 50 to 1: people browse far more than they edit.
+    add: [users, app, db]
+    flows:
+      - { edge: u-app, dots: 2 }
+      - { edge: app-db, dots: 2 }
+    metrics:
+      - { label: reads, value: 2k/s }
+      - { label: DB CPU, value: 30%, tone: good }
+    changes:
+      - "+ API and database"
+      - "# Read : write ratio ≈ 50 : 1"
+
+  - title: Traffic grows, the database groans
+    kind: problem
+    body: >-
+      Traffic grows to 20k reads a second. The database is now the bottleneck: CPU near the top,
+      queries waiting on each other, pages slowing down. Yet logs show the same few thousand
+      popular products are being read over and over.
+    status: { db: hot }
+    badges: { db: { text: CPU 95%, tone: bad } }
+    flows:
+      - { edge: u-app, dots: 5, speed: fast }
+      - { edge: app-db, dots: 5, speed: fast, tone: warn }
+    metrics:
+      - { label: reads, value: 20k/s, tone: warn }
+      - { label: p99, value: 900 ms, tone: bad }
+    changes:
+      - "~ Reads 2k → 20k per second"
+      - "! Database CPU 95%"
+    tip: Popularity is skewed. A small slice of the data gets most of the reads.
+
+  - title: "Cache-aside: check memory first"
+    kind: technique
+    body: >-
+      Put an in-memory cache such as Redis next to the API. On each read the API asks the cache
+      first. A **hit** returns in about 1 ms and never touches the database. Only on a **miss**
+      does it query the database, then store the result in the cache with a **TTL** so it expires
+      eventually.
+    add: [cache]
+    flows:
+      - { edge: u-app, dots: 4, speed: fast }
+      - { edge: app-cache, dots: 4, speed: fast, tone: good }
+      - { edge: app-db, dots: 1 }
+    status: {}
+    badges:
+      cache: { text: hit ratio 92%, tone: good }
+      db: { text: CPU 25%, tone: good }
+    metrics:
+      - { label: p50, value: 3 ms, tone: good }
+      - { label: DB reads, value: 1.6k/s, tone: good }
+    changes:
+      - "+ Redis cache, read first"
+      - "= 92% of reads never reach the database"
+    tip: With a 90% hit ratio the database sees one tenth of the reads.
+
+  - title: Follow a miss
+    kind: insight
+    body: >-
+      Product 42 is not cached yet. The API gets a miss, reads the row from the database, writes
+      it into the cache with a 10 minute TTL, then returns it. The next thousand readers get a hit.
+      The application owns this logic, which is why the pattern is called cache-aside (or lazy
+      loading).
+    flows:
+      - { edge: app-cache, dots: 1, tone: warn }
+      - { edge: app-db, dots: 1 }
+      - { edge: app-db, dots: 1, back: true }
+      - { edge: app-cache, dots: 1, tone: good }
+    badges:
+      cache: { text: "miss → SET product:42", tone: warn }
+    changes:
+      - "~ 1. GET cache → miss"
+      - "~ 2. SELECT from database"
+      - "~ 3. SET product:42 with TTL 600 s"
+      - "= Only the first reader pays the 20 ms"
+
+  - title: Writes make the cache lie
+    kind: problem
+    body: >-
+      A seller changes the price. The database has the new price, but the cache still serves the
+      old one until the TTL runs out. The safe default: **update the database, then delete the
+      cache key**. The next read misses and loads the fresh row. Deleting beats updating the cache,
+      because two writers racing to update can leave the older value behind.
+    badges:
+      db: { text: price = 19.99, tone: good }
+      cache: { text: "DEL product:42", tone: warn }
+    flows:
+      - { edge: app-db, dots: 1 }
+      - { edge: app-cache, dots: 1, tone: warn }
+    changes:
+      - "! Stale price served until the key is gone"
+      - "~ On write: UPDATE database, then DEL cache key"
+      - "# A short TTL caps how stale data can ever get"
+    tip: Every cache is a consistency decision. Say how stale is acceptable, and for how long.
+
+  - title: Write-through or write-back?
+    kind: tradeoff
+    body: >-
+      **Write-through** writes the cache and the database together, so reads are always warm but
+      every write pays for both. **Write-back** writes only to the cache and flushes to the
+      database later. Writes are very fast, but a cache crash loses whatever was not flushed. Use
+      write-back only for data you can afford to lose or rebuild, such as counters or view counts.
+    badges:
+      cache: write-through
+    flows:
+      - { edge: app-cache, dots: 2 }
+      - { edge: app-db, dots: 2 }
+    changes:
+      - "# Cache-aside: simplest, the default answer"
+      - "# Write-through: warm reads, slower writes"
+      - "# Write-back: fastest writes, can lose data"
+
+  - title: "Case: a hot key expires"
+    kind: case
+    body: >-
+      The home page's top-deals key expires at 9:00. In the next 50 ms, 5,000 requests all miss
+      at once and all query the database for the same row: a **cache stampede**. Fixes: let only
+      one request rebuild the key while others wait (**request coalescing** or a short lock), add
+      random jitter to TTLs so keys do not expire together, and refresh hot keys before they expire.
+    status: { db: hot }
+    badges:
+      cache: { text: top-deals expired, tone: bad }
+      db: { text: "5,000 identical queries", tone: bad }
+    flows:
+      - { edge: u-app, dots: 5, speed: fast }
+      - { edge: app-cache, dots: 3, tone: warn }
+      - { edge: app-db, dots: 5, speed: fast, tone: bad }
+    changes:
+      - "! Thousands of misses for one key at the same moment"
+      - "+ Fix: single-flight rebuild, jittered TTL, early refresh"
+
+  - title: The cache goes down
+    kind: problem
+    body: >-
+      Redis restarts. Hit ratio drops to zero and all 20k reads land on a database sized for 2k.
+      Plan for this: run Redis with replicas, warm the cache back gradually, and protect the
+      database with timeouts, a circuit breaker and load shedding, so a slow cache becomes a
+      degraded site rather than a dead one.
+    status: { cache: down, db: hot }
+    badges:
+      db: { text: 10× normal load, tone: bad }
+    flows:
+      - { edge: u-app, dots: 5, speed: fast }
+      - { edge: app-db, dots: 5, speed: fast, tone: bad }
+    metrics:
+      - { label: hit ratio, value: 0%, tone: bad }
+    changes:
+      - "! The cache was hiding 90% of the load"
+      - "+ Replicated cache, warm-up, circuit breaker on the DB"
+    tip: If the database cannot survive the cache disappearing, the cache is part of your availability story.
+
+  - title: Size it and evict
+    kind: technique
+    body: >-
+      Memory is finite, so when it fills the cache evicts something, usually the **least recently
+      used** key (LRU). For sizing, use the 80/20 rule: cache the hottest ~20% of items. With 50M
+      products at 2 KB each, 20% is about 20 GB, which fits on one large cache node or a small
+      cluster.
+    status: {}
+    badges:
+      cache: { text: 20 GB · LRU · TTL 10 min, tone: good }
+    flows:
+      - { edge: u-app, dots: 3 }
+      - { edge: app-cache, dots: 3, tone: good }
+      - { edge: app-db, dots: 1 }
+    changes:
+      - "# 50M items × 2 KB × 20% ≈ 20 GB"
+      - "~ Eviction: LRU; expiry: TTL"
+
+  - title: Recap
+    kind: recap
+    body: >-
+      Cache-aside puts hot data in memory and cuts database reads by an order of magnitude. Decide
+      how stale data may be, delete keys on writes, protect hot keys from stampedes, and make sure
+      the database survives a cold cache.
+    flows:
+      - { edge: u-app, dots: 3 }
+      - { edge: app-cache, dots: 3, tone: good }
+      - { edge: app-db, dots: 1 }
+    changes:
+      - "= Reads mostly from memory"
+      - "= Writes: update DB, delete key"
+      - "= Stampede and outage plans in place"
+
+takeaways:
+  - "**Cache-aside**: read the cache, on a miss read the DB and fill the cache with a TTL."
+  - A high **hit ratio** (90%+) divides database reads by ten or more.
+  - "On writes, **update the database then delete the key**; TTL bounds staleness."
+  - Guard hot keys against **stampedes** with single-flight rebuilds and jittered TTLs.
+  - Size with **80/20** and evict with **LRU**; the database must survive a cold cache.
+
+quiz:
+  - q: A price change must show within a few seconds. What do you do on a write?
+    options:
+      - Update the cache, then the database
+      - Update the database, then delete the cache key
+      - Wait for the 24 hour TTL
+      - Write only to the cache
+    answer: 1
+    why: Deleting after the database write forces the next read to load the fresh value, and avoids two writers leaving an older value in the cache.
+  - q: Your cache hit ratio is 95%. Reads are 40k/s. Roughly how many reach the database?
+    options: [40k/s, 20k/s, 2k/s, 200/s]
+    answer: 2
+    why: 5% of 40k is 2k reads per second.
+  - q: Thousands of requests miss the same key at the same moment. What is this called, and what fixes it?
+    options:
+      - Cache penetration; use a bloom filter
+      - A cache stampede; single-flight rebuild and jittered TTLs
+      - Write amplification; batch the writes
+      - Replication lag; read from the leader
+    answer: 1
+    why: A stampede is many simultaneous misses for one hot key. Let one request rebuild it, and spread expiry times.
+  - q: When is write-back caching a reasonable choice?
+    options:
+      - For payment records
+      - For view counters you can rebuild or lose a little of
+      - For user passwords
+      - Never
+    answer: 1
+    why: Write-back can lose recent writes if the cache dies, so use it only for data where that is acceptable.
+
+interview:
+  ask:
+    - What is the read to write ratio?
+    - How stale can the data be, and for which fields?
+    - How big is the hot set, and how uneven is popularity?
+    - Is there per-user data, or is everything shared?
+  say:
+    - "Reads are 50:1 and skewed, so I'll add a cache-aside Redis layer with a 10 minute TTL."
+    - "On updates I write the database and delete the key, so the next read reloads it."
+    - "The hot 20% of 50M products is about 20 GB, which fits in a small Redis cluster."
+  followUps:
+    - q: How do you stop stale data after an update?
+      a: Delete the key after the database write, keep TTLs short for data that changes, and for strict cases publish change events (or use CDC) to invalidate every cache that holds the key.
+    - q: What happens if the cache cluster dies?
+      a: Reads fall back to the database, so it needs headroom or protection. Use replicas for the cache, timeouts and a circuit breaker on the database, shed low-priority traffic, and warm the cache gradually.
+    - q: One key gets a million reads a second. What now?
+      a: A single cache node cannot serve that. Copy the key to several nodes (key suffixes or read replicas), or add a small in-process cache in each API server with a very short TTL.
+  redFlags:
+    - Adding a cache without saying how it gets invalidated.
+    - Caching data that must be strongly consistent, such as account balances, without a plan.
+    - Assuming the cache is always up.
+  numbers:
+    - Redis read ≈ 0.5–1 ms; database read ≈ 5–20 ms.
+    - A single Redis node handles ~100k simple ops/s.

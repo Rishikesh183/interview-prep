@@ -1,0 +1,243 @@
+title: Replication
+hook: Keep several copies of your data so one dead disk is a non-event, and reads have somewhere to go.
+minutes: 9
+learn:
+  - How leader–follower replication works
+  - Scaling reads with followers, and the lag that comes with it
+  - Synchronous versus asynchronous replication
+  - Failover, lost writes and split brain
+  - Multi-leader and leaderless designs with quorums
+
+diagram:
+  nodes:
+    - { id: app, type: service, label: App servers, x: 0, y: 1 }
+    - { id: leader, type: sql_db, label: Leader, sub: zone a, x: 1, y: 1 }
+    - { id: f1, type: sql_db, label: Follower 1, sub: zone b, x: 2, y: 0 }
+    - { id: f2, type: sql_db, label: Follower 2, sub: zone c, x: 2, y: 2 }
+  edges:
+    - { id: app-leader, from: app, to: leader, label: writes }
+    - { id: l-f1, from: leader, to: f1, label: change log, async: true }
+    - { id: l-f2, from: leader, to: f2, label: change log, async: true }
+    - { id: app-f1, from: app, to: f1, label: reads, manual: true }
+    - { id: app-f2, from: app, to: f2, label: reads, manual: true }
+    - { id: f1-f2, from: f1, to: f2, label: change log, async: true, manual: true }
+
+steps:
+  - title: One copy is one disk away from disaster
+    kind: setup
+    body: >-
+      Everything lives in one database server. If its disk fails or its zone goes dark, the data
+      is gone or unreachable until someone restores last night's backup, losing a day of orders.
+    add: [app, leader]
+    flows:
+      - { edge: app-leader, dots: 3 }
+    badges:
+      leader: { text: only copy, tone: warn }
+    changes:
+      - "! Single copy: hardware failure = data loss"
+
+  - title: Leader and followers
+    kind: technique
+    body: >-
+      Add **followers** in other zones. All writes go to the **leader**, which records each change
+      in its log and streams the log to the followers; they apply the same changes in the same
+      order. A replication factor of 3 across zones is a common default.
+    add: [f1, f2]
+    badges:
+      leader: { text: accepts writes, tone: good }
+      f1: replaying log
+      f2: replaying log
+    flows:
+      - { edge: app-leader, dots: 3 }
+      - { edge: l-f1, dots: 2 }
+      - { edge: l-f2, dots: 2 }
+    changes:
+      - "+ Two followers in other zones"
+      - "= Three copies of every row"
+
+  - title: Followers serve reads
+    kind: technique
+    body: >-
+      Followers hold the same data, so they can answer reads. A read-heavy app sends queries to
+      followers and only writes to the leader, multiplying read capacity. Writes do not scale this
+      way: every follower still applies every write.
+    add: [app-f1, app-f2]
+    flows:
+      - { edge: app-leader, dots: 1 }
+      - { edge: app-f1, dots: 3 }
+      - { edge: app-f2, dots: 3 }
+      - { edge: l-f1, dots: 1 }
+      - { edge: l-f2, dots: 1 }
+    metrics:
+      - { label: read capacity, value: ×3, tone: good }
+    changes:
+      - "~ Reads spread over followers"
+      - "! Write capacity unchanged"
+
+  - title: 'Case: "I just saved it, where did it go?"'
+    kind: case
+    body: >-
+      With asynchronous replication, followers run a little behind, usually milliseconds, sometimes
+      seconds under load. A user saves their profile (leader) and the refresh reads a follower that
+      has not caught up, so the old profile appears. Fix with **read-your-writes**: read a user's own
+      recent changes from the leader, or wait until the follower has reached their write.
+    status: { f1: hot }
+    badges:
+      f1: { text: lag 2 s · old profile, tone: bad }
+    flows:
+      - { edge: app-leader, dots: 1, tone: good }
+      - { edge: app-f1, dots: 1, back: true, tone: bad }
+      - { edge: l-f1, dots: 1, speed: slow }
+    changes:
+      - "! Replication lag shows stale data"
+      - "+ Read your own recent writes from the leader"
+    tip: Replica reads are eventually consistent. Decide which screens can tolerate that.
+
+  - title: Synchronous or asynchronous?
+    kind: tradeoff
+    body: >-
+      **Asynchronous**: the leader confirms a write before followers have it. Fast, but if the leader
+      dies those last writes may be lost. **Synchronous**: the leader waits for followers. Nothing
+      confirmed is lost, but writes are slower and a slow follower stalls everything. A common middle
+      ground waits for **one** follower and lets the rest catch up.
+    status: {}
+    badges:
+      f1: { text: sync (waited for), tone: good }
+      f2: async
+    flows:
+      - { edge: app-leader, dots: 2 }
+      - { edge: l-f1, dots: 2 }
+      - { edge: l-f2, dots: 1, speed: slow }
+    changes:
+      - "# Async: fast, may lose the last writes"
+      - "# Sync: safe, slower, can stall"
+      - "= Semi-sync: wait for one follower"
+
+  - title: The leader dies
+    kind: case
+    body: >-
+      The leader's zone goes down. **Failover** promotes the most up-to-date follower to leader and
+      points writes at it. Any writes the old leader confirmed but had not shipped are lost (with
+      async replication), and clients must find the new leader, so plan for a few seconds of errors.
+    status: { leader: down, f1: focus }
+    badges:
+      f1: { text: promoted to leader, tone: good }
+      leader: { text: zone a down, tone: bad }
+    add: [f1-f2]
+    flows:
+      - { edge: app-f1, dots: 3 }
+      - { edge: f1-f2, dots: 2 }
+    changes:
+      - "~ Follower 1 promoted; follower 2 now follows it"
+      - "! Unshipped async writes are lost"
+
+  - title: "Case: two leaders at once"
+    kind: case
+    body: >-
+      The old leader was only cut off, not dead. It comes back still believing it is the leader and
+      accepts writes, while follower 1 does too. Now the data has diverged: **split brain**. Prevent
+      it by electing leaders with a **majority vote** (a consensus protocol) and stamping each term
+      with an increasing number, so storage and clients reject the old leader.
+    status: { leader: hot, f1: hot }
+    badges:
+      leader: { text: "thinks: term 7", tone: bad }
+      f1: { text: "leader: term 8", tone: good }
+    flows:
+      - { edge: app-leader, dots: 2, tone: bad }
+      - { edge: app-f1, dots: 2 }
+    changes:
+      - "! Two nodes accepting writes"
+      - "+ Majority election + term numbers fence the old leader"
+
+  - title: Leaderless and multi-leader
+    kind: technique
+    body: >-
+      Some stores (Cassandra, DynamoDB-style) let **any replica** take writes. A write goes to N
+      replicas and succeeds when W confirm; a read asks R replicas and takes the newest. If
+      **W + R > N**, every read overlaps at least one fresh copy. Conflicts from concurrent writes
+      are resolved by version numbers or last-write-wins.
+    remove: [f1-f2]
+    status: {}
+    badges:
+      leader: "N=3 · W=2"
+      app: "R=2 · W+R > N"
+    flows:
+      - { edge: app-leader, dots: 2 }
+      - { edge: app-f1, dots: 2 }
+      - { edge: app-f2, dots: 1 }
+    changes:
+      - "+ Quorums: W + R > N"
+      - "! Concurrent writes need conflict resolution"
+
+  - title: Recap
+    kind: recap
+    body: >-
+      Replication keeps copies for durability and read capacity. Followers lag, so plan
+      read-your-writes. Choose sync or async per durability need, plan failover, and fence old
+      leaders with majority elections. Leaderless systems use quorums instead of a single leader.
+    flows:
+      - { edge: app-leader, dots: 2 }
+      - { edge: app-f1, dots: 2 }
+      - { edge: app-f2, dots: 2 }
+      - { edge: l-f1, dots: 1 }
+      - { edge: l-f2, dots: 1 }
+    changes:
+      - "= Three copies across zones"
+      - "= Reads scale; writes still go through one leader"
+
+takeaways:
+  - "**Leader–follower**: writes to the leader, changes streamed to followers; RF 3 across zones."
+  - Followers scale **reads**, not writes, and **lag** behind; use **read-your-writes** where it matters.
+  - "**Async** is fast but can lose the last writes on failover; **sync** is safe but slower."
+  - "Failover needs **majority election** and term numbers to avoid **split brain**."
+  - "Leaderless stores use **quorums**: W + R > N."
+
+quiz:
+  - q: A user edits a post and sees the old version after refreshing. Reads go to followers. What is the fix?
+    options:
+      - Add more followers
+      - Read the user's own recent writes from the leader
+      - Switch to a cache
+      - Use a bigger leader
+    answer: 1
+    why: The follower has not caught up yet. Routing a user's reads of their own data to the leader for a while hides the lag.
+  - q: Which setting can lose confirmed writes when the leader dies?
+    options: [Synchronous replication, Asynchronous replication, Both, Neither]
+    answer: 1
+    why: With async replication the leader confirms before followers have the change, so a crash can lose it.
+  - q: N = 3 replicas. Which choice guarantees reads see the latest confirmed write?
+    options: ["W=1, R=1", "W=2, R=2", "W=1, R=2", "W=2, R=1"]
+    answer: 1
+    why: W + R must exceed N so the read set overlaps the write set. 2 + 2 > 3.
+  - q: What prevents a cut-off old leader from accepting writes after a new one is elected?
+    options:
+      - A longer timeout
+      - Majority-based election with increasing term numbers
+      - Restarting the old leader
+      - Read replicas
+    answer: 1
+    why: A node without a majority cannot be elected, and the higher term number lets everyone reject the stale leader.
+
+interview:
+  ask:
+    - How bad is losing the last second of writes? Is this money?
+    - Is the workload read-heavy?
+    - One region or several? What recovery time is acceptable?
+  say:
+    - "Postgres with a leader and two followers across zones, semi-synchronous to one follower so a zone loss doesn't lose confirmed writes."
+    - "Reads go to followers, except a user's own data right after they write it, which comes from the leader."
+    - "Failover is automated with a majority-based election so we can't get two leaders."
+  followUps:
+    - q: What happens to in-flight writes during failover?
+      a: Writes confirmed before the leader died may be lost if they were async. Clients see errors for a few seconds and must retry, which is why writes should be idempotent.
+    - q: How do you monitor replication health?
+      a: Track lag in seconds or bytes per follower, alert when it grows, and take lagging followers out of the read pool.
+    - q: Multi-region writes?
+      a: Either one leader region with others reading (simpler, higher write latency far away), or multi-leader with conflict resolution, or partition users so each region leads its own users.
+  redFlags:
+    - Assuming replicas add write capacity.
+    - Ignoring replication lag on read-after-write screens.
+    - Failover with no protection against split brain.
+  numbers:
+    - Same-region replication lag is typically under 100 ms; cross-region is 50–200 ms or more.
+    - Replication factor 3 across availability zones is the common default.

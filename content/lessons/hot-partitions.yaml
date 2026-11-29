@@ -1,0 +1,233 @@
+title: Hot partitions
+hook: Hashing spreads keys evenly. It cannot spread one key that everyone wants.
+minutes: 9
+learn:
+  - Why one popular key overloads one partition
+  - Why more partitions and replicas do not help
+  - Caching read hotspots
+  - Salting write hotspots into buckets, and merging on read
+  - When a hot key must stay in one place
+
+diagram:
+  nodes:
+    - { id: api, type: service, label: Likes API, x: 0, y: 1 }
+    - { id: cache, type: cache, label: Cache, sub: hot reads, x: 1, y: 2.3 }
+    - { id: p1, type: nosql_kv, label: Partition 1, x: 2, y: 0 }
+    - { id: p2, type: nosql_kv, label: Partition 2, x: 2, y: 1 }
+    - { id: p3, type: nosql_kv, label: Partition 3, x: 2, y: 2 }
+    - { id: agg, type: worker, label: Aggregator, sub: sums buckets, x: 3, y: 1 }
+  edges:
+    - { id: api-p1, from: api, to: p1 }
+    - { id: api-p2, from: api, to: p2 }
+    - { id: api-p3, from: api, to: p3 }
+    - { id: api-cache, from: api, to: cache, label: read hot }
+    - { id: p1-agg, from: p1, to: agg, async: true }
+    - { id: p2-agg, from: p2, to: agg, async: true }
+    - { id: p3-agg, from: p3, to: agg, async: true }
+
+steps:
+  - title: Likes spread across partitions
+    kind: setup
+    body: >-
+      Like counts are stored by `post_id` in a partitioned key-value store. Hashing spreads posts
+      evenly, so each partition gets a similar share of traffic. Each partition also has a limit,
+      for example a few thousand writes a second.
+    add: [api, p1, p2, p3]
+    flows:
+      - { edge: api-p1, dots: 2 }
+      - { edge: api-p2, dots: 2 }
+      - { edge: api-p3, dots: 2 }
+    metrics:
+      - { label: per partition, value: ~2k writes/s, tone: good }
+    changes:
+      - "+ Counters partitioned by hash(post_id)"
+
+  - title: One post goes viral
+    kind: problem
+    body: >-
+      A celebrity's post gets 600,000 likes a second. All of them update **one key**, which lives in
+      **one partition**. That partition is throttled while the others sit almost idle. Users see
+      errors and lost likes, even though the cluster as a whole has plenty of capacity.
+    status: { p2: hot }
+    badges:
+      p2: { text: "post 42 · 600k writes/s", tone: bad }
+    flows:
+      - { edge: api-p2, dots: 5, speed: fast, tone: bad }
+      - { edge: api-p1, dots: 1 }
+      - { edge: api-p3, dots: 1 }
+    metrics:
+      - { label: partition 2, value: throttled, tone: bad }
+    changes:
+      - "! One key → one partition → one bottleneck"
+
+  - title: Why the usual fixes fail
+    kind: insight
+    body: >-
+      More partitions do not help: the key still hashes to exactly one. Read replicas do not help
+      writes: every replica applies every write. Consistent hashing does not help: it spreads keys,
+      not popularity. You need to change **how the hot key is stored**.
+    badges:
+      p1: { text: idle, tone: good }
+      p3: { text: idle, tone: good }
+      p2: { text: overloaded, tone: bad }
+    flows:
+      - { edge: api-p2, dots: 5, speed: fast, tone: bad }
+    changes:
+      - "# More partitions: key still in one"
+      - "# Replicas: still apply every write"
+
+  - title: "Read hotspots: cache it"
+    kind: technique
+    body: >-
+      If the hot key is mostly **read** (a celebrity profile, a viral product page), cache it, or
+      keep several copies, and coalesce refreshes so the partition sees one read per refresh. A small
+      in-process cache in each API server with a 1–2 s TTL absorbs enormous read rates.
+    add: [cache]
+    status: {}
+    badges:
+      cache: { text: "post 42 · TTL 2 s", tone: good }
+    flows:
+      - { edge: api-cache, dots: 5, speed: fast, tone: good }
+      - { edge: api-p2, dots: 1 }
+    changes:
+      - "+ Cache hot reads near the API"
+
+  - title: "Write hotspots: salt the key"
+    kind: technique
+    body: >-
+      Writes cannot be cached away. Split the logical key into buckets: `post42#0` … `post42#15`.
+      Each like picks a bucket (randomly or by user id), and the buckets hash to different
+      partitions. 600k writes a second over 16 buckets is about **37.5k per bucket**, before skew.
+      Check that against the measured per-partition limit to choose the bucket count.
+    status: {}
+    badges:
+      p1: "post42#0, #3, #7…"
+      p2: "post42#1, #4, #9…"
+      p3: "post42#2, #5, #8…"
+    flows:
+      - { edge: api-p1, dots: 4, speed: fast }
+      - { edge: api-p2, dots: 4, speed: fast }
+      - { edge: api-p3, dots: 4, speed: fast }
+    metrics:
+      - { label: per bucket, value: ~37.5k/s, tone: warn }
+    changes:
+      - "+ 16 buckets for the hot key"
+      - "= Load spread across partitions"
+
+  - title: Reads must merge the buckets
+    kind: tradeoff
+    body: >-
+      The total is now spread over 16 rows, so reading it means fetching all 16 and summing. That is
+      fine for occasional reads; for frequent reads, an **aggregator** sums the buckets every second
+      and stores the total. You gave up a simple atomic counter for scale.
+    add: [agg]
+    flows:
+      - { edge: p1-agg, dots: 1 }
+      - { edge: p2-agg, dots: 1 }
+      - { edge: p3-agg, dots: 1 }
+    badges:
+      agg: { text: total = Σ 16 buckets, tone: good }
+    changes:
+      - "~ Reads: sum all buckets (or read the aggregate)"
+      - "! No single atomic increment anymore"
+
+  - title: "Case: the last concert seat"
+    kind: case
+    body: >-
+      A concert's last 100 seats are hot too, but you cannot split "seats left" into buckets and let
+      each sell independently; together they might sell 120. Exclusive ownership needs **one
+      authority**: serialise sales through one partition or a queue, or pre-split the inventory into
+      fixed blocks that each bucket owns outright.
+    status: { p2: focus }
+    badges:
+      p2: { text: "seats left: one authority", tone: warn }
+    flows:
+      - { edge: api-p2, dots: 3 }
+    changes:
+      - "! Salting breaks exactly-N guarantees"
+      - "+ Serialise, or give each bucket its own fixed stock"
+
+  - title: Find hot keys before users do
+    kind: technique
+    body: >-
+      Track the top keys per partition and alert on throttling. Some systems split hot keys
+      automatically, or switch a key into bucket mode when it crosses a threshold. Choosing a
+      **deterministic** suffix (such as `hash(user) mod 16`) also lets you find one user's like
+      again, for example to unlike.
+    status: {}
+    badges:
+      api: "top keys: post 42, 77…"
+    flows:
+      - { edge: api-p1, dots: 2 }
+      - { edge: api-p2, dots: 2 }
+      - { edge: api-p3, dots: 2 }
+    changes:
+      - "+ Per-key metrics and alerts"
+      - "# Deterministic suffixes allow targeted lookups"
+
+  - title: Recap
+    kind: recap
+    body: >-
+      A hot key overloads one partition no matter how many you have. Cache read hotspots; salt write
+      hotspots into buckets and merge on read; keep exclusive resources under one authority; and
+      monitor top keys.
+    flows:
+      - { edge: api-cache, dots: 3, tone: good }
+      - { edge: api-p1, dots: 2 }
+      - { edge: api-p2, dots: 2 }
+      - { edge: api-p3, dots: 2 }
+      - { edge: p2-agg, dots: 1 }
+    changes:
+      - "= Hot reads cached, hot writes bucketed"
+
+takeaways:
+  - A single hot key lives in **one partition**; more partitions or replicas do not fix it.
+  - "**Read** hotspots: cache or replicate the value, and coalesce refreshes."
+  - "**Write** hotspots: salt into buckets (`key#0…#15`); reads merge or use an aggregate."
+  - Salting breaks **exclusive** counts such as seats; keep one authority for those.
+  - Measure per-partition limits and **monitor top keys**.
+
+quiz:
+  - q: A counter gets 400k writes/s and a partition handles about 25k/s. Roughly how many buckets do you need at minimum?
+    options: ["4", "16", "64", "1"]
+    answer: 1
+    why: 400k ÷ 25k = 16, and you would add more for skew and headroom.
+  - q: Why doesn't adding read replicas fix a write-hot key?
+    options:
+      - Replicas are slower
+      - Every replica must apply every write anyway
+      - Replicas cannot store counters
+      - It does fix it
+    answer: 1
+    why: Replicas copy all writes, so the write load on that key is unchanged.
+  - q: You salt a stock counter for the last 50 items into 10 buckets that sell independently. What can go wrong?
+    options: [Nothing, Overselling, Slower reads only, Higher storage cost only]
+    answer: 1
+    why: Buckets cannot see each other's sales, so together they can sell more than 50.
+  - q: A celebrity profile is read 1M times a second. What is the simplest fix?
+    options: [Salt the key, Cache it with a short TTL near the API, Add partitions, Shard by user]
+    answer: 1
+    why: It is a read hotspot, so a short-lived cache absorbs the reads without changing the data model.
+
+interview:
+  ask:
+    - Is the hot key hot for reads, writes, or both?
+    - Does the value need to be exact and immediate, or can it be summed later?
+    - Is it an exclusive resource (seats, stock) or a counter?
+  say:
+    - "Likes on a viral post are a write hotspot, so I'll salt the counter into 16 buckets and have an aggregator publish the total every second."
+    - "Celebrity profiles are read-hot, so they get an in-process cache with a 2 second TTL."
+    - "Seat inventory stays under a single authority; we don't salt anything that must not oversell."
+  followUps:
+    - q: How do you choose the number of buckets?
+      a: Divide the peak write rate by the measured per-partition limit, then add headroom for skew. Make it configurable per key so only hot keys pay the read cost.
+    - q: How do you show an accurate like count?
+      a: Show the aggregate, which is a second or so behind. If exactness matters at a moment (for example a final tally), sum all buckets.
+    - q: How do you detect hot keys?
+      a: Sample request keys per partition, keep a top-K, and alert on throttling or partition-level latency.
+  redFlags:
+    - Answering a hot key with "add more shards".
+    - Salting an inventory count and overselling.
+    - Ignoring per-partition throughput limits.
+  numbers:
+    - "Buckets needed ≈ peak writes per key ÷ per-partition write limit (+ headroom)."

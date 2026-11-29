@@ -1,0 +1,74 @@
+# The Learn course: every concept card sits in exactly one module, in teaching order.
+# A card with content/lessons/<slug>.yaml becomes an interactive step-through lesson.
+modules:
+  - id: basics
+    title: Start here
+    blurb: How one request moves through a system, how to size it, and how to spread the load.
+    concepts:
+      - scalability-basics
+      - back-of-envelope-estimation
+      - api-design-rest-grpc
+      - load-balancing
+      - cdn
+
+  - id: speed
+    title: Make it fast
+    blurb: Serve hot data from memory, find rows without scanning, and survive a stampede.
+    concepts:
+      - caching-strategies
+      - cache-stampede
+      - indexing
+      - search-indexes
+
+  - id: data
+    title: Store data at scale
+    blurb: Pick a database, copy it, split it, and keep one busy key from melting a shard.
+    concepts:
+      - database-choice-sql-vs-nosql
+      - replication
+      - sharding-partitioning
+      - consistent-hashing
+      - hot-partitions
+      - object-storage-blobs
+      - geo-indexing
+      - id-generation
+
+  - id: correctness
+    title: Consistency and coordination
+    blurb: What "correct" means across machines, and how to make retries and multi-step work safe.
+    concepts:
+      - cap-pacelc
+      - consistency-models
+      - distributed-locks-consensus
+      - idempotency
+      - sagas-distributed-transactions
+      - transactional-outbox
+      - change-data-capture
+
+  - id: async
+    title: Async and real-time
+    blurb: Queues, streams and push connections, and the fan-out choices behind every feed.
+    concepts:
+      - message-queues-vs-streams
+      - pub-sub
+      - websockets-realtime
+      - fan-out-on-write
+      - fan-out-on-read
+      - hybrid-fan-out
+
+  - id: resilience
+    title: Stay up under pressure
+    blurb: Limit, shed, retry and watch, so one bad dependency does not take the whole site down.
+    concepts:
+      - rate-limiting-algorithms
+      - backpressure-load-shedding
+      - fault-tolerance-retries
+      - observability
+
+  - id: frontend
+    title: Frontend system design
+    blurb: State, contracts, speed and offline recovery inside the browser.
+    concepts:
+      - frontend-state-and-contracts
+      - frontend-performance
+      - frontend-recovery-and-offline

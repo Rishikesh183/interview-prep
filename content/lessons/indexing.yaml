@@ -1,0 +1,251 @@
+title: Indexing
+hook: Without an index the database reads every row to find yours. With one, it reads about four pages.
+minutes: 9
+learn:
+  - What a full table scan costs
+  - How a B-tree finds a row in a few steps
+  - Composite indexes and the leftmost-prefix rule
+  - Covering indexes that skip the table
+  - Why every index slows writes, and how to check the plan
+
+diagram:
+  nodes:
+    - { id: app, type: service, label: Orders API, x: 0, y: 1 }
+    - { id: idx, type: sql_db, label: Index · user_id, sub: B-tree, x: 1, y: 0 }
+    - { id: idx2, type: sql_db, label: Composite index, sub: "(user_id, date)", x: 1, y: 2 }
+    - { id: table, type: sql_db, label: orders table, sub: 50M rows, x: 2, y: 1 }
+  edges:
+    - { id: scan, from: app, to: table, label: "WHERE user_id = 42", manual: true }
+    - { id: app-idx, from: app, to: idx, label: lookup 42 }
+    - { id: idx-table, from: idx, to: table, label: row locations }
+    - { id: app-idx2, from: app, to: idx2, label: lookup + range }
+    - { id: idx2-table, from: idx2, to: table, label: row locations, manual: true }
+
+steps:
+  - title: Find one user's orders
+    kind: setup
+    body: >-
+      The orders page runs `SELECT * FROM orders WHERE user_id = 42`. The table has 50 million
+      rows stored roughly in the order they were inserted, so user 42's orders are scattered all
+      over it.
+    add: [app, table, scan]
+    flows:
+      - { edge: scan, dots: 2 }
+    changes:
+      - "+ orders: 50M rows, no index on user_id"
+
+  - title: The full table scan
+    kind: problem
+    body: >-
+      With nothing to guide it, the database reads **every row** and checks `user_id` on each. That
+      is gigabytes of reading to return a handful of rows, and it gets slower every day as the
+      table grows. Run it a few times a second and the database is busy doing nothing useful.
+    status: { table: hot }
+    badges:
+      table: { text: "reads 50M rows · 4 s", tone: bad }
+    flows:
+      - { edge: scan, dots: 4, speed: slow, tone: bad }
+    metrics:
+      - { label: query, value: 4 s, tone: bad }
+      - { label: rows read, value: 50M, tone: bad }
+    changes:
+      - "! Cost grows with the table, not with the result"
+
+  - title: Add a B-tree index
+    kind: technique
+    body: >-
+      An **index** is a separate, sorted structure: `user_id` values in order, each pointing to
+      where its rows live. The database walks the tree from the root to the right leaf, then fetches
+      just those rows. It is like the index at the back of a book.
+    remove: [scan]
+    add: [idx]
+    status: {}
+    badges:
+      idx: { text: "3–4 levels to any key", tone: good }
+    flows:
+      - { edge: app-idx, dots: 2 }
+      - { edge: idx-table, dots: 2, tone: good }
+    metrics:
+      - { label: query, value: 2 ms, tone: good }
+      - { label: rows read, value: "12", tone: good }
+    changes:
+      - "+ CREATE INDEX ON orders (user_id)"
+      - "= 4 s → 2 ms"
+
+  - title: Why the tree is so shallow
+    kind: insight
+    body: >-
+      Each B-tree node is a disk page holding hundreds of keys, so every level multiplies the reach
+      by hundreds. Three levels cover millions of keys; four cover billions. Leaves are linked in
+      order, so **range** queries (`created_at > …`) and `ORDER BY` can walk them too.
+    badges:
+      idx: "fan-out ~300 per level"
+    flows:
+      - { edge: app-idx, dots: 1 }
+      - { edge: idx-table, dots: 1, tone: good }
+    changes:
+      - "# 300 × 300 × 300 ≈ 27M keys in 3 levels"
+      - "# Works for =, <, >, BETWEEN, ORDER BY"
+
+  - title: Composite indexes and column order
+    kind: technique
+    body: >-
+      The page shows a user's **latest** orders: `WHERE user_id = 42 ORDER BY created_at DESC
+      LIMIT 20`. An index on `(user_id, created_at)` stores each user's orders already sorted by
+      date, so no sort is needed. Column order matters: it serves queries on `user_id`, or
+      `user_id` plus date, but **not** date alone (the leftmost-prefix rule).
+    add: [idx2, idx2-table]
+    status: { idx2: focus }
+    badges:
+      idx2: { text: "sorted by user, then date", tone: good }
+    flows:
+      - { edge: app-idx2, dots: 2 }
+      - { edge: idx2-table, dots: 2, tone: good }
+    changes:
+      - "+ Index on (user_id, created_at)"
+      - "# Serves: user · user + date. Not: date alone"
+
+  - title: Covering indexes skip the table
+    kind: technique
+    body: >-
+      The order list only shows id, date, status and total. If the index **includes** those
+      columns too, the database can answer straight from the index without visiting the table at
+      all. That saves a random read per row, which adds up fast on long lists.
+    status: {}
+    badges:
+      idx2: { text: "INCLUDE (status, total)", tone: good }
+      table: not touched
+    flows:
+      - { edge: app-idx2, dots: 3, tone: good }
+    changes:
+      - "+ Covering index: every needed column is in the index"
+      - "= Index-only read"
+
+  - title: Every index taxes writes
+    kind: tradeoff
+    body: >-
+      Each insert or update must change the table **and every index** on it. Six indexes can turn
+      one write into seven, slow inserts down and take extra storage. Index the queries you actually
+      run, drop the ones nobody uses, and be careful on write-heavy tables.
+    status: { table: hot }
+    badges:
+      table: { text: "1 insert → 1 + 6 index writes", tone: warn }
+    flows:
+      - { edge: idx-table, dots: 2, back: true, tone: warn }
+      - { edge: idx2-table, dots: 2, back: true, tone: warn }
+    changes:
+      - "! Indexes speed reads and slow writes"
+      - "# Remove unused indexes"
+
+  - title: "Case: the index the database ignored"
+    kind: case
+    body: >-
+      You index `is_active`, but 95% of rows are active, so the planner decides reading the whole
+      table is cheaper than jumping around the index. Low-selectivity columns make poor indexes.
+      Always check with **EXPLAIN**: it shows whether a query uses an index or scans, and how many
+      rows it expects.
+    status: {}
+    badges:
+      table: { text: "EXPLAIN → Seq Scan", tone: bad }
+    flows:
+      - { edge: idx-table, dots: 1 }
+    changes:
+      - "! An index on a 95%-true flag is rarely used"
+      - "+ Verify every hot query with EXPLAIN"
+
+  - title: "Case: the index stops fitting in memory"
+    kind: case
+    body: >-
+      Indexes are fast because their upper levels and hot pages sit in memory. As the table grows,
+      the indexes outgrow RAM, lookups start hitting disk, and latency jumps suddenly rather than
+      gradually. Watch index size against memory, archive old rows, or partition the table.
+    status: { idx: hot, idx2: hot }
+    badges:
+      idx: { text: "38 GB index · 32 GB RAM", tone: bad }
+    flows:
+      - { edge: app-idx, dots: 2, speed: slow, tone: warn }
+      - { edge: app-idx2, dots: 2, speed: slow, tone: warn }
+    metrics:
+      - { label: p99, value: "4 ms → 90 ms", tone: bad }
+    changes:
+      - "! Performance falls off a cliff, not a slope"
+      - "+ Archive, partition, or add memory"
+
+  - title: Recap
+    kind: recap
+    body: >-
+      An index turns "read everything" into "walk a short tree". Match composite index columns to
+      your filters and sort order, include columns to skip the table, keep the count low on
+      write-heavy tables, and confirm every hot query with EXPLAIN.
+    status: {}
+    flows:
+      - { edge: app-idx2, dots: 2, tone: good }
+      - { edge: app-idx, dots: 1 }
+      - { edge: idx-table, dots: 1, tone: good }
+    changes:
+      - "= Every hot query backed by an index"
+
+takeaways:
+  - Without an index the database **scans every row**; cost grows with the table.
+  - "A **B-tree** is shallow (3–4 levels) and supports equality, ranges and ORDER BY."
+  - "**Composite** index column order matters: leftmost prefix only."
+  - "**Covering** indexes answer from the index alone."
+  - Every index **slows writes**; verify plans with **EXPLAIN** and watch index size against memory.
+
+quiz:
+  - q: You have an index on (country, city). Which query can use it efficiently?
+    options:
+      - "WHERE city = 'Pune'"
+      - "WHERE country = 'IN' AND city = 'Pune'"
+      - "WHERE zip = '411001'"
+      - ORDER BY city
+    answer: 1
+    why: A composite index serves its leftmost columns. City alone skips the first column, so the index cannot be walked by city.
+  - q: Inserts on a log table got 5× slower after a sprint. What is the likely cause?
+    options:
+      - The table needs a primary key
+      - Several new indexes were added
+      - Reads increased
+      - The cache is cold
+    answer: 1
+    why: Every index must be updated on every insert, so extra indexes directly slow writes.
+  - q: The query plan shows a sequential scan despite an index on is_deleted. Why?
+    options:
+      - The index is corrupt
+      - Most rows share the same value, so scanning is cheaper
+      - Indexes do not work on booleans
+      - The query is cached
+    answer: 1
+    why: Low-selectivity columns match most rows, so the planner prefers a scan over many random index lookups.
+  - q: What makes an index "covering" for a query?
+    options:
+      - It is the primary key
+      - It contains every column the query needs
+      - It is stored in memory
+      - It covers every table
+    answer: 1
+    why: If all needed columns are in the index, the database never has to read the table rows.
+
+interview:
+  ask:
+    - What are the hottest queries, and what do they filter and sort by?
+    - How write-heavy is this table?
+    - How big will the table get?
+  say:
+    - "The hot query is a user's latest orders, so I'll add a composite index on (user_id, created_at DESC)."
+    - "The short code is the primary key, so each redirect is a single index lookup."
+    - "This table is write-heavy, so I'll keep it to two indexes and push search to a separate index."
+  followUps:
+    - q: Which index serves your most frequent query?
+      a: Name the exact index and columns, and why their order matches the WHERE and ORDER BY. Interviewers want to see every hot query backed by a key or index.
+    - q: How would you find slow queries in production?
+      a: Turn on slow-query logging or query statistics, sort by total time, then run EXPLAIN (ANALYZE) on the worst ones to see scans, row estimates and sorts.
+    - q: Why not index every column?
+      a: Each index costs storage and slows every write, and unused indexes still pay that cost. Index for the queries you actually run.
+  redFlags:
+    - Hot queries with no matching index.
+    - Indexing low-selectivity flags and expecting speed.
+    - Ignoring the write cost of many indexes.
+  numbers:
+    - A B-tree with ~300 keys per page reaches ~27M keys in 3 levels.
+    - Random disk read ~100 µs (SSD); memory ~100 ns.

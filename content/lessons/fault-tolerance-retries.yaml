@@ -1,0 +1,226 @@
+title: Timeouts, retries and circuit breakers
+hook: One slow dependency should cost you one feature, not the whole site.
+minutes: 9
+learn:
+  - How a hanging dependency cascades
+  - Timeouts and deadline budgets
+  - Retries with exponential backoff, jitter and budgets
+  - Circuit breakers that fail fast
+  - Graceful degradation and redundancy
+
+diagram:
+  nodes:
+    - { id: users, type: web_client, label: Shoppers, x: 0, y: 1 }
+    - { id: checkout, type: service, label: Checkout API, sub: 200 threads, x: 1, y: 1 }
+    - { id: inv, type: service, label: Inventory, sub: zone a, x: 2, y: 0.4 }
+    - { id: inv2, type: service, label: Inventory, sub: zone b, x: 2, y: 1.6 }
+    - { id: recs, type: service, label: Recommendations, x: 1, y: -0.3 }
+    - { id: cache, type: cache, label: Stale cache, sub: last good answer, x: 1, y: 2.3 }
+  edges:
+    - { id: u-c, from: users, to: checkout }
+    - { id: c-inv, from: checkout, to: inv, label: reserve stock }
+    - { id: c-inv2, from: checkout, to: inv2, manual: true }
+    - { id: c-recs, from: checkout, to: recs, label: suggestions }
+    - { id: c-cache, from: checkout, to: cache, manual: true }
+
+steps:
+  - title: Checkout depends on others
+    kind: setup
+    body: >-
+      Checkout calls inventory to reserve stock and a recommendation service for "you might also like".
+      Each call usually takes 30 ms. The checkout server handles requests with a pool of 200 threads.
+    add: [users, checkout, inv, recs]
+    flows:
+      - { edge: u-c, dots: 3 }
+      - { edge: c-inv, dots: 2 }
+      - { edge: c-recs, dots: 2 }
+    changes:
+      - "+ Two downstream calls per checkout"
+
+  - title: One slow dependency takes everything down
+    kind: problem
+    body: >-
+      Recommendations starts hanging. Checkout has no timeout, so each request waits forever, holding a
+      thread. Within seconds all 200 threads are stuck waiting on a non-essential feature, and checkout
+      stops responding entirely: a **cascading failure**.
+    status: { recs: hot, checkout: hot }
+    badges:
+      recs: { text: "hanging", tone: bad }
+      checkout: { text: "200 / 200 threads blocked", tone: bad }
+    flows:
+      - { edge: u-c, dots: 5, tone: bad }
+      - { edge: c-recs, dots: 5, speed: slow, tone: bad }
+    changes:
+      - "! No timeout = threads held forever"
+      - "! A side feature broke the core path"
+
+  - title: Timeouts on every call
+    kind: technique
+    body: >-
+      Every network call gets a **timeout** a little above its normal p99, say 100 ms. Better still, pass
+      a **deadline** with the request: if checkout has 800 ms in total, each downstream call gets only what
+      remains, and nobody keeps working on a request the user has already abandoned.
+    status: {}
+    badges:
+      checkout: { text: "deadline 800 ms", tone: good }
+      recs: { text: "timeout 100 ms", tone: warn }
+    flows:
+      - { edge: u-c, dots: 3 }
+      - { edge: c-inv, dots: 2 }
+      - { edge: c-recs, dots: 2, tone: warn }
+    changes:
+      - "+ Timeouts and propagated deadlines"
+
+  - title: Retry, but carefully
+    kind: technique
+    body: >-
+      Many failures are momentary, so retry, but only operations that are **idempotent**, with
+      **exponential backoff** (100 ms, 200 ms, 400 ms…) and **jitter** (random spread) so clients do not
+      retry in lockstep. Cap attempts, and stop when the deadline is near.
+    badges:
+      checkout: "retry 1 → wait 100–200 ms"
+    flows:
+      - { edge: c-inv, dots: 2, tone: warn }
+      - { edge: c-inv, dots: 1, back: true, tone: good }
+    changes:
+      - "+ Backoff + jitter, idempotent calls only"
+
+  - title: "Case: the retry storm"
+    kind: case
+    body: >-
+      Three layers each retry 3 times. When the bottom service struggles, one user request becomes up to
+      **27** calls to it, exactly when it is weakest. Retry at **one** layer only, and keep a **retry
+      budget**: retries may be at most, say, 10% of normal traffic.
+    status: { inv: hot }
+    badges:
+      inv: { text: "3 × 3 × 3 = 27× load", tone: bad }
+    flows:
+      - { edge: c-inv, dots: 5, speed: fast, tone: bad }
+    changes:
+      - "! Retries multiply across layers"
+      - "+ Retry at one layer, within a budget"
+
+  - title: Circuit breakers fail fast
+    kind: technique
+    body: >-
+      When most calls to recommendations fail, stop calling it. A **circuit breaker** trips **open** after
+      too many failures and fails instantly for a cool-down period. Then it goes **half-open** and lets a
+      few test calls through; if they succeed it **closes** again. The struggling service gets room to
+      recover.
+    status: { recs: down }
+    badges:
+      c-recs: { text: "breaker OPEN · retry in 30 s", tone: bad }
+      checkout: { text: "fails fast, 0 ms", tone: good }
+    flows:
+      - { edge: u-c, dots: 3 }
+      - { edge: c-inv, dots: 2 }
+    changes:
+      - "+ Breaker: closed → open → half-open"
+
+  - title: Degrade gracefully
+    kind: technique
+    body: >-
+      With recommendations unavailable, checkout should still work. Hide the widget, or show a **cached**
+      answer from earlier. Decide per dependency what the fallback is: stale data, a default, a smaller
+      feature, or (for something essential like payment) a clear error.
+    add: [cache, c-cache]
+    badges:
+      cache: { text: "show last good suggestions", tone: good }
+    flows:
+      - { edge: u-c, dots: 3, tone: good }
+      - { edge: c-inv, dots: 2, tone: good }
+      - { edge: c-cache, dots: 1 }
+    changes:
+      - "+ Fallbacks: stale, default or hidden"
+      - "= Checkout keeps working"
+
+  - title: No single copy of anything
+    kind: technique
+    body: >-
+      Inventory itself must not have one instance in one zone. Run copies in several **availability
+      zones** behind a balancer, with replicated data, so a zone failure means reduced capacity rather than
+      an outage. Test it: kill instances on purpose.
+    add: [inv2, c-inv2]
+    status: { inv: down }
+    badges:
+      inv: { text: "zone a down", tone: bad }
+      inv2: { text: "serving all traffic", tone: good }
+    flows:
+      - { edge: c-inv2, dots: 3, tone: good }
+    changes:
+      - "+ Redundant instances across zones"
+
+  - title: Recap
+    kind: recap
+    body: >-
+      Put a timeout (and a propagated deadline) on every call, retry idempotent calls once with backoff,
+      jitter and a budget, trip circuit breakers when a dependency is failing, fall back gracefully, and
+      run everything redundantly across zones.
+    status: {}
+    flows:
+      - { edge: u-c, dots: 3 }
+      - { edge: c-inv, dots: 1 }
+      - { edge: c-inv2, dots: 1 }
+      - { edge: c-recs, dots: 1 }
+    changes:
+      - "= Failures stay contained"
+
+takeaways:
+  - Every call needs a **timeout**; propagate **deadlines**.
+  - Retry only **idempotent** calls, with **exponential backoff and jitter**, at **one layer**, within a **budget**.
+  - "**Circuit breakers** fail fast and give a struggling dependency room to recover."
+  - "**Degrade gracefully**: stale data, defaults or hidden features."
+  - Run **redundant** instances across zones.
+
+quiz:
+  - q: Why add random jitter to retry delays?
+    options:
+      - To make retries faster
+      - So many clients do not retry at exactly the same moment
+      - To avoid timeouts
+      - Because backoff requires it
+    answer: 1
+    why: Without jitter, clients that failed together retry together, creating synchronised spikes.
+  - q: Three service layers each retry 2 extra times (3 attempts). How many calls can reach the bottom service per user request?
+    options: ["3", "6", "9", "27"]
+    answer: 3
+    why: 3 × 3 × 3 = 27 attempts in the worst case.
+  - q: What does a circuit breaker do when it is open?
+    options:
+      - Retries harder
+      - Fails calls immediately without contacting the dependency
+      - Queues calls for later
+      - Restarts the dependency
+    answer: 1
+    why: Failing fast saves resources and gives the dependency time to recover.
+  - q: The recommendation service is down. What should checkout do?
+    options:
+      - Fail the checkout
+      - Complete checkout and hide or use cached recommendations
+      - Wait until it is back
+      - Retry indefinitely
+    answer: 1
+    why: Non-essential features should degrade without breaking the core path.
+
+interview:
+  ask:
+    - Which dependencies are essential and which are optional?
+    - What is the end-to-end latency budget?
+    - Which operations are safe to retry?
+  say:
+    - "Every call has a timeout derived from the request deadline; checkout's budget is 800 ms."
+    - "Only the edge retries, once, with jittered backoff and a 10% retry budget."
+    - "Recommendations sit behind a circuit breaker and fall back to cached suggestions."
+  followUps:
+    - q: How do you pick timeout values?
+      a: Start a little above the dependency's p99 under normal load, and make sure the sum of sequential calls fits the caller's own deadline.
+    - q: Where do retries belong?
+      a: At one layer, usually closest to the user or the failing hop, never at every layer, and only for idempotent work or with idempotency keys.
+    - q: How do you limit damage from one slow dependency besides breakers?
+      a: Bulkheads, meaning separate thread or connection pools per dependency, so one slow call can't consume the capacity everything else needs.
+  redFlags:
+    - Calls without timeouts.
+    - Retrying at every layer, or retrying non-idempotent writes.
+    - Core paths that fail when an optional feature fails.
+  numbers:
+    - "Worst-case attempts = attempts per layer ^ layers (3 layers × 3 = 27)."

@@ -1,0 +1,200 @@
+title: Frontend state and contracts
+hook: Put each piece of state in exactly one home, and most UI bugs never get written.
+minutes: 9
+learn:
+  - Where each kind of state belongs
+  - Query cache keys that include every input
+  - Racing responses and cancellation
+  - An API adapter as the trust boundary
+  - Optimistic mutations and invalidation
+
+diagram:
+  nodes:
+    - { id: url, type: router, label: URL, sub: "?q=shoes&size=9", x: 0, y: -0.2 }
+    - { id: page, type: ui_component, label: Search page, sub: input · results, x: 0, y: 1 }
+    - { id: store, type: client_store, label: App store, sub: theme · session, x: 0, y: 2.2 }
+    - { id: qc, type: query_cache, label: Query cache, sub: keyed results, x: 1, y: 1 }
+    - { id: adapter, type: api_client, label: API adapter, sub: validate · abort, x: 2, y: 1 }
+    - { id: server, type: service, label: Search API, x: 3, y: 1 }
+  edges:
+    - { id: page-url, from: page, to: url, label: committed filters }
+    - { id: page-store, from: page, to: store }
+    - { id: page-qc, from: page, to: qc, label: useQuery(key) }
+    - { id: qc-adapter, from: qc, to: adapter }
+    - { id: adapter-server, from: adapter, to: server, label: "GET /search" }
+    - { id: page-server, from: page, to: server, label: fetch in component, manual: true }
+
+steps:
+  - title: A search page
+    kind: setup
+    body: >-
+      A product search page has a text box, filters, a results list and a cart badge. The first version
+      fetches inside the component and stores everything (query, filters, results, loading flags) in one
+      big global store.
+    add: [page, server, page-server]
+    flows:
+      - { edge: page-server, dots: 2 }
+    changes:
+      - "+ Component fetches directly; one global store"
+
+  - title: One home per kind of state
+    kind: technique
+    body: >-
+      Sort state by where it belongs. **Text being typed**: local component state. **Committed filters**:
+      the **URL**, so links share and the back button works. **Server data**: a **query cache**, keyed by
+      what was asked. **Truly app-wide** things (theme, signed-in user): a small store. Everything else
+      is **derived**, not stored.
+    remove: [page-server]
+    add: [url, store, qc, adapter]
+    flows:
+      - { edge: page-url, dots: 1 }
+      - { edge: page-qc, dots: 2 }
+      - { edge: qc-adapter, dots: 2 }
+      - { edge: adapter-server, dots: 2 }
+    changes:
+      - "+ URL for shareable state"
+      - "+ Query cache for server data"
+      - "~ Global store shrinks to truly global state"
+    tip: Two copies of the same data will eventually disagree. Derive instead of syncing.
+
+  - title: Keys include every input
+    kind: technique
+    body: >-
+      A cache entry is only correct for the exact question asked. Its **key** must include every input
+      that changes the answer: `["search", query, filters, page, userId]`. Leave out `userId` and one user
+      can see another's cached results after switching accounts.
+    badges:
+      qc: { text: "['search','shoes',{size:9},1,u42]", tone: good }
+    flows:
+      - { edge: page-qc, dots: 2, tone: good }
+    changes:
+      - "+ Cache key = every input + identity"
+
+  - title: "Case: the late response wins"
+    kind: case
+    body: >-
+      The user types "re", then "red". The "re" request is slow and returns **after** "red", so the list
+      shows results for "re" under a box that says "red". **Abort** stale requests, and also check that a
+      response still matches the current key or request generation before committing it, because aborting
+      can lose the race too.
+    status: { page: hot }
+    badges:
+      page: { text: "box: red · list: re", tone: bad }
+      adapter: { text: "abort 're' · ignore stale", tone: good }
+    flows:
+      - { edge: adapter-server, dots: 2, tone: warn }
+      - { edge: adapter-server, dots: 1, back: true, tone: bad }
+    changes:
+      - "! Out-of-order responses overwrite newer ones"
+      - "+ AbortController + generation/key check"
+
+  - title: The adapter is a trust boundary
+    kind: technique
+    body: >-
+      All network calls go through one **API adapter**. It adds auth, handles cancellation and retries,
+      **validates** responses against a schema (for example with zod) and maps them into the shapes the UI
+      uses. A backend change then breaks loudly in one place, instead of as `undefined` somewhere deep in a
+      component.
+    status: {}
+    badges:
+      adapter: { text: "schema.parse(response)", tone: good }
+    flows:
+      - { edge: qc-adapter, dots: 2 }
+      - { edge: adapter-server, dots: 2, back: true, tone: good }
+    changes:
+      - "+ Validate and normalise at the boundary"
+
+  - title: Optimistic mutations
+    kind: technique
+    body: >-
+      Adding to cart should feel instant. Update the UI **optimistically**, send the mutation, then
+      reconcile with the server's answer (including its version), or **roll back** with a message if it
+      fails. Afterwards **invalidate** every query the change affects, such as cart and stock.
+    badges:
+      page: { text: "cart 3 → 4 (pending)", tone: warn }
+      qc: "invalidate ['cart'], ['stock', p9]"
+    flows:
+      - { edge: page-qc, dots: 1 }
+      - { edge: qc-adapter, dots: 1 }
+      - { edge: adapter-server, dots: 1 }
+    changes:
+      - "+ Optimistic update with rollback"
+      - "+ Invalidate affected keys"
+
+  - title: Why one big store hurts
+    kind: tradeoff
+    body: >-
+      A global store makes everything reachable, but copying server data into it means you now own
+      caching, staleness and invalidation by hand, and broad subscriptions re-render half the app on every
+      change. Keep state close to where it is used, and reach for a global store only for genuinely shared
+      client state.
+    status: { store: focus }
+    flows:
+      - { edge: page-store, dots: 1 }
+    changes:
+      - "! Duplicated server data drifts"
+      - "# Keep state near its consumers"
+
+  - title: Recap
+    kind: recap
+    body: >-
+      Give each piece of state one home: local, URL, query cache or a small store. Key caches by every
+      input including identity, guard against late responses, validate at an API adapter, and make
+      mutations optimistic with rollback and targeted invalidation.
+    status: {}
+    flows:
+      - { edge: page-url, dots: 1 }
+      - { edge: page-qc, dots: 2 }
+      - { edge: qc-adapter, dots: 2 }
+      - { edge: adapter-server, dots: 2 }
+    changes:
+      - "= Predictable UI state"
+
+takeaways:
+  - "One home per state: **local**, **URL**, **query cache**, small **global store**; derive the rest."
+  - Cache **keys** include every input and the **user identity**.
+  - Abort stale requests **and** check the response still matches before committing.
+  - An **API adapter** validates and normalises responses at the trust boundary.
+  - "**Optimistic** mutations with rollback, then **invalidate** affected queries."
+
+quiz:
+  - q: Where should the committed search filters live so a user can share the results?
+    options: [Component state, The URL, localStorage, The global store]
+    answer: 1
+    why: URL state is shareable, bookmarkable and works with the back button.
+  - q: A user switches accounts and briefly sees the previous user's results. What is missing?
+    options:
+      [A loading spinner, The user identity in the cache key, A longer cache time, A global store]
+    answer: 1
+    why: Without identity in the key, cached entries are shared across users.
+  - q: The response for an older query arrives after the newer one. What prevents showing it?
+    options:
+      - A faster server
+      - Aborting the old request and ignoring responses that don't match the current key
+      - Debouncing only
+      - Caching longer
+    answer: 1
+    why: Cancellation saves work, and the key/generation check guarantees stale results are not committed.
+
+interview:
+  ask:
+    - Which state must survive a refresh or be shareable?
+    - Which data comes from the server, and how fresh must it be?
+    - Can a user switch accounts or tenants in the same tab?
+  say:
+    - "Typed text is local, committed filters live in the URL, results in a React Query cache keyed by query, filters and user id."
+    - "The API adapter validates every response with zod and aborts superseded requests."
+    - "Add-to-cart is optimistic and invalidates the cart and stock queries afterwards."
+  followUps:
+    - q: How do you debounce search without bugs?
+      a: Debounce the committed query (for example 250 ms), still abort and ignore stale responses, and show results only for the current key.
+    - q: When do you need a global store at all?
+      a: For client state shared across distant parts of the app that isn't server data, such as the signed-in user, theme or a multi-step wizard.
+    - q: How do you handle a mutation conflict?
+      a: Send the version you edited; if the server rejects it, roll back the optimistic change, refetch, and show the user what changed.
+  redFlags:
+    - Copying server responses into a global store by hand.
+    - Cache keys without user identity.
+    - Trusting API responses without validation.
+  numbers:
+    - A typical search debounce is 200–300 ms.

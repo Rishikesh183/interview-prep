@@ -1,0 +1,211 @@
+title: Observability
+hook: '"Checkout is slow." Metrics tell you that, traces tell you where, logs tell you why.'
+minutes: 8
+learn:
+  - The four golden signals and why percentiles matter
+  - Structured logs with request ids
+  - Distributed traces that find the slow hop
+  - Alerting on symptoms and SLOs
+  - Keeping telemetry affordable
+
+diagram:
+  nodes:
+    - { id: users, type: web_client, label: Users, x: 0, y: 1 }
+    - { id: api, type: service, label: Checkout API, x: 1, y: 1 }
+    - { id: pay, type: service, label: Payment service, x: 2, y: 1 }
+    - { id: db, type: sql_db, label: Payments DB, x: 3, y: 1 }
+    - { id: metrics, type: time_series_db, label: Metrics, sub: time series, x: 1, y: 2.3 }
+    - { id: logs, type: search_index, label: Logs, sub: structured JSON, x: 2, y: 2.3 }
+    - { id: traces, type: monitoring, label: Traces, sub: spans per request, x: 3, y: 2.3 }
+    - { id: alerts, type: monitoring, label: On-call alerts, x: 0, y: 2.3 }
+  edges:
+    - { id: u-api, from: users, to: api }
+    - { id: api-pay, from: api, to: pay }
+    - { id: pay-db, from: pay, to: db }
+    - { id: api-metrics, from: api, to: metrics, async: true }
+    - { id: pay-logs, from: pay, to: logs, async: true }
+    - { id: pay-traces, from: pay, to: traces, async: true }
+    - { id: metrics-alerts, from: metrics, to: alerts, label: SLO burn }
+
+steps:
+  - title: Flying blind
+    kind: setup
+    body: >-
+      Users report that checkout is slow "sometimes". There are three services and a database, and no
+      telemetry. You can only guess, restart things, and hope.
+    add: [users, api, pay, db]
+    status: { db: hot }
+    flows:
+      - { edge: u-api, dots: 3 }
+      - { edge: api-pay, dots: 3 }
+      - { edge: pay-db, dots: 3, speed: slow }
+    changes:
+      - "! No data: debugging by guesswork"
+
+  - title: Metrics and the golden signals
+    kind: technique
+    body: >-
+      Every service emits **metrics** to a time-series database. Watch the four golden signals:
+      **latency** (as percentiles: p50, p95, p99, not averages), **traffic**, **errors**, and **saturation**
+      (how full pools, queues and CPUs are). Dashboards show you **that** something is wrong and when it
+      started.
+    add: [metrics]
+    status: {}
+    badges:
+      metrics: { text: "p99 2.4 s since 14:05", tone: bad }
+    flows:
+      - { edge: api-metrics, dots: 2 }
+      - { edge: u-api, dots: 2 }
+    metrics:
+      - { label: p50, value: 180 ms, tone: good }
+      - { label: p99, value: 2.4 s, tone: bad }
+    changes:
+      - "+ Latency · traffic · errors · saturation"
+      - "# Averages hide the slow tail"
+
+  - title: Traces show where
+    kind: technique
+    body: >-
+      A **trace** follows one request across services. Each hop records a **span** with its start and
+      duration, linked by a shared trace id passed in headers. One slow trace shows instantly that 2.1 of
+      the 2.4 seconds were spent in a single database query inside the payment service.
+    add: [traces]
+    status: { db: hot }
+    badges:
+      traces: { text: "db query 2.1 s of 2.4 s", tone: bad }
+    flows:
+      - { edge: pay-traces, dots: 2 }
+      - { edge: pay-db, dots: 2, speed: slow, tone: bad }
+    changes:
+      - "+ Trace id propagated across services"
+      - "= Slow hop found in one view"
+
+  - title: Logs say why
+    kind: technique
+    body: >-
+      **Structured logs** (JSON with fields, not free text) record events with the **trace id**, user id
+      and key details. Jump from the slow trace to its logs: the query scans a table because a new filter
+      on `merchant_id` has no index.
+    add: [logs]
+    badges:
+      logs: "trace=9f2… query=… rows_scanned=4.1M"
+    flows:
+      - { edge: pay-logs, dots: 2 }
+    changes:
+      - "+ Structured logs keyed by trace id"
+      - "= Root cause: missing index"
+
+  - title: Alert on what users feel
+    kind: technique
+    body: >-
+      Page someone on **symptoms**: error rate and latency that users experience, not every high CPU
+      reading. Define an **SLO**, for example "99.9% of checkouts under 1 s each month", and alert when
+      the **error budget** is burning fast. Causes (CPU, disk) belong on dashboards.
+    add: [alerts]
+    status: {}
+    badges:
+      alerts: { text: "budget burning 14× → page", tone: warn }
+    flows:
+      - { edge: api-metrics, dots: 2 }
+      - { edge: metrics-alerts, dots: 1 }
+    changes:
+      - "+ SLOs and burn-rate alerts"
+      - "# Page on symptoms, graph the causes"
+
+  - title: Error budgets steer the team
+    kind: insight
+    body: >-
+      A 99.9% monthly SLO allows about **43 minutes** of failure. While budget remains, ship features; when
+      it is spent, slow releases and fix reliability. It turns "how reliable should we be?" into a number
+      everyone agrees on.
+    badges:
+      metrics: { text: "budget left: 18 of 43 min", tone: warn }
+    flows:
+      - { edge: api-metrics, dots: 1 }
+    changes:
+      - "# 99.9% / month ≈ 43 min of errors"
+
+  - title: Telemetry costs money
+    kind: tradeoff
+    body: >-
+      Putting user ids in metric labels creates millions of time series (**high cardinality**) and a huge
+      bill. Logging every request at debug level does the same. Keep metric labels bounded, **sample**
+      traces (all errors and slow requests, a small share of the rest), and set log retention.
+    badges:
+      metrics: { text: "label user_id → 12M series", tone: bad }
+      traces: { text: "sample 5% + all errors", tone: good }
+    flows:
+      - { edge: api-metrics, dots: 1 }
+      - { edge: pay-traces, dots: 1 }
+      - { edge: pay-logs, dots: 1 }
+    changes:
+      - "! High-cardinality labels explode cost"
+      - "+ Sampling and retention"
+
+  - title: Recap
+    kind: recap
+    body: >-
+      Metrics with percentiles tell you something is wrong; traces tell you where; structured logs tied by
+      trace id tell you why. Alert on user-facing symptoms against SLOs, spend the error budget
+      deliberately, and keep telemetry cardinality and volume in check.
+    flows:
+      - { edge: u-api, dots: 2 }
+      - { edge: api-pay, dots: 2 }
+      - { edge: pay-db, dots: 2, tone: good }
+      - { edge: api-metrics, dots: 1 }
+      - { edge: pay-traces, dots: 1 }
+      - { edge: pay-logs, dots: 1 }
+    changes:
+      - "= Find, explain and fix in minutes"
+
+takeaways:
+  - "**Metrics**: latency percentiles, traffic, errors, saturation; they show *that* something is wrong."
+  - "**Traces** with propagated ids show *where* time goes."
+  - "**Structured logs** with trace ids show *why*."
+  - Alert on **symptoms** via **SLOs** and error-budget burn, not on every cause.
+  - Watch **cardinality**; **sample** traces and set retention.
+
+quiz:
+  - q: Average latency looks fine but users complain. Which metric should you check?
+    options: [CPU usage, p99 latency, Request count, Uptime]
+    answer: 1
+    why: The average hides the slow tail that a minority of requests (and many users over a session) experience.
+  - q: Which tool best shows which service in a chain made a request slow?
+    options: [Logs, A distributed trace, A CPU graph, An uptime check]
+    answer: 1
+    why: Traces break one request into timed spans per hop.
+  - q: Roughly how much downtime does a 99.9% monthly SLO allow?
+    options: [About 4 minutes, About 43 minutes, About 7 hours, About 3 days]
+    answer: 1
+    why: 0.1% of 30 days ≈ 43 minutes.
+  - q: Why not add user_id as a metric label?
+    options:
+      - It is private
+      - It creates a time series per user, exploding cardinality and cost
+      - Metrics cannot store strings
+      - It slows the database
+    answer: 1
+    why: Each unique label value is its own series; per-user data belongs in logs or traces.
+
+interview:
+  ask:
+    - What are the availability and latency targets?
+    - Who is on call, and what should wake them up?
+    - How many services does a request cross?
+  say:
+    - "Each service exports RED metrics (rate, errors, duration) with p50/p99, and we alert on SLO burn rate, not CPU."
+    - "We propagate a trace id through every hop and include it in structured logs."
+    - "Traces are sampled at 5%, plus every error and slow request."
+  followUps:
+    - q: What would you put on the main dashboard?
+      a: Request rate, error rate and latency percentiles per endpoint, saturation of key resources (pools, queues, disk), and dependency health, with deploy markers.
+    - q: How do you avoid alert fatigue?
+      a: Page only on user-facing symptoms with burn-rate thresholds, route lower-severity issues to tickets, and delete alerts that never lead to action.
+    - q: How would you find a problem that only affects one customer?
+      a: Use logs or traces filtered by that customer's id, since per-customer metrics would be too high-cardinality.
+  redFlags:
+    - Averages instead of percentiles.
+    - Paging on every CPU spike.
+    - No correlation id across services.
+  numbers:
+    - "99.9% ≈ 43 min/month; 99.99% ≈ 4.3 min/month."

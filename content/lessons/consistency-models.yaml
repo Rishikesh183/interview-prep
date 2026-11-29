@@ -1,0 +1,237 @@
+title: Consistency models
+hook: '"Consistent" is not one thing. Name the guarantee each screen actually needs.'
+minutes: 9
+learn:
+  - Eventual consistency and where it is fine
+  - Read-your-writes and monotonic reads
+  - Strong (linearizable) consistency and its cost
+  - Transaction isolation levels and lost updates
+  - Picking a guarantee per feature
+
+diagram:
+  nodes:
+    - { id: alice, type: web_client, label: Alice, x: 0, y: 0 }
+    - { id: bob, type: mobile_client, label: Bob, x: 0, y: 2 }
+    - { id: leader, type: sql_db, label: Leader, sub: takes writes, x: 1, y: 0 }
+    - { id: f1, type: sql_db, label: Follower 1, sub: lag 3 s, x: 2, y: 1 }
+    - { id: f2, type: sql_db, label: Follower 2, sub: up to date, x: 1, y: 2 }
+  edges:
+    - { id: a-l, from: alice, to: leader, label: write }
+    - { id: l-f1, from: leader, to: f1, async: true }
+    - { id: l-f2, from: leader, to: f2, async: true }
+    - { id: a-f1, from: alice, to: f1, label: read, manual: true }
+    - { id: b-f1, from: bob, to: f1, label: read, manual: true }
+    - { id: b-f2, from: bob, to: f2, label: read }
+
+steps:
+  - title: Writes to a leader, reads from copies
+    kind: setup
+    body: >-
+      A social app writes to a leader and reads from followers. Followers apply changes a moment
+      later, and each one lags by a different amount. What users see depends on which copy answers.
+    add: [alice, bob, leader, f1, f2]
+    flows:
+      - { edge: a-l, dots: 2 }
+      - { edge: l-f1, dots: 1, speed: slow }
+      - { edge: l-f2, dots: 2 }
+      - { edge: b-f2, dots: 2 }
+    changes:
+      - "+ Leader for writes, followers for reads"
+
+  - title: "Eventual consistency"
+    kind: technique
+    body: >-
+      The weakest useful promise: if writes stop, all copies **eventually** agree. Until then, a read
+      may return an older value. That is perfectly fine for like counts, view counts, search results
+      and most feeds, and it is what makes those reads cheap and always available.
+    badges:
+      f1: { text: "likes: 1,203", tone: warn }
+      f2: { text: "likes: 1,210", tone: good }
+    flows:
+      - { edge: b-f2, dots: 2 }
+      - { edge: l-f1, dots: 1, speed: slow }
+    changes:
+      - "# Copies converge if writes stop"
+      - "= Fine for counters, feeds, search"
+
+  - title: "Case: Alice's edit vanishes"
+    kind: case
+    body: >-
+      Alice changes her bio, the page reloads, and the read goes to the lagging follower: her old bio
+      is back. She thinks the save failed and edits again. She needed **read-your-writes**: a user always
+      sees their own changes. Route a user's reads to the leader for a few seconds after they write, or
+      read from any copy that has reached their write's position.
+    add: [a-f1]
+    status: { f1: hot }
+    badges:
+      f1: { text: old bio, tone: bad }
+      leader: { text: new bio, tone: good }
+    flows:
+      - { edge: a-l, dots: 1, tone: good }
+      - { edge: a-f1, dots: 1, back: true, tone: bad }
+    changes:
+      - "! A user's own write is invisible to them"
+      - "+ Read-your-writes: own data from the leader (or a caught-up copy)"
+
+  - title: "Case: Bob's comment disappears"
+    kind: case
+    body: >-
+      Bob reads a thread from follower 2 and sees a new comment. He refreshes, hits follower 1, which
+      is further behind, and the comment is gone, as if time went backwards. **Monotonic reads** prevent
+      this: pin each user to one replica (for example by hashing their user id), so they never step
+      back to an older state.
+    remove: [a-f1]
+    add: [b-f1]
+    status: { f1: hot }
+    badges:
+      f2: { text: comment visible, tone: good }
+      f1: { text: comment missing, tone: bad }
+    flows:
+      - { edge: b-f2, dots: 1, tone: good }
+      - { edge: b-f1, dots: 1, back: true, tone: bad }
+    changes:
+      - "! Reads from different replicas go back in time"
+      - "+ Monotonic reads: stick a user to one replica"
+
+  - title: Strong consistency
+    kind: technique
+    body: >-
+      Some data must behave as if there were a single copy: every read sees the latest completed write.
+      That is **linearizability**. Account balances, seat booking and "is this username taken?" need it.
+      Get it by reading from the leader, or from a consensus-based store that confirms with a majority.
+    remove: [b-f1]
+    status: { leader: focus }
+    badges:
+      leader: { text: "balances · seats · usernames", tone: good }
+    flows:
+      - { edge: a-l, dots: 3, tone: good }
+    changes:
+      - "+ Critical reads go to the leader / a quorum"
+
+  - title: What strong costs
+    kind: tradeoff
+    body: >-
+      Strong reads all hit the leader (no read scaling there), wait for coordination, and fail when the
+      leader is unreachable. Across regions they add a long round trip. That is why systems mix models:
+      strong where a wrong answer is costly, weaker everywhere else.
+    status: {}
+    badges:
+      leader: { text: "every strong read lands here", tone: warn }
+    flows:
+      - { edge: a-l, dots: 4, speed: fast, tone: warn }
+    metrics:
+      - { label: strong read, value: leader only, tone: warn }
+      - { label: eventual read, value: any copy, tone: good }
+    changes:
+      - "! Strong = less scale, more latency, less availability"
+
+  - title: "Inside one database: isolation"
+    kind: technique
+    body: >-
+      Concurrency causes anomalies even with one copy. Two checkouts read `stock = 1`, both subtract
+      one, both write 0: one item sold twice (a **lost update**). Isolation levels control this: **read
+      committed** allows it; **snapshot/repeatable read** prevents some cases; **serializable** behaves
+      as if transactions ran one at a time. Or use an atomic update with a condition: `UPDATE … SET
+      stock = stock - 1 WHERE stock > 0`.
+    status: { leader: hot }
+    badges:
+      leader: { text: "2 checkouts · stock 1 → sold twice", tone: bad }
+    flows:
+      - { edge: a-l, dots: 2, tone: warn }
+    changes:
+      - "! Read-modify-write races lose updates"
+      - "+ Conditional update, row lock, or SERIALIZABLE"
+
+  - title: Pick a guarantee per screen
+    kind: insight
+    body: >-
+      Make it explicit. Profile edits: read-your-writes. Comment threads: monotonic reads. Like counts
+      and search: eventual. Balances, stock and usernames: strong, with safe transactions. Writing this
+      down is what interviewers mean by "discuss consistency".
+    status: {}
+    badges:
+      alice: read-your-writes
+      bob: monotonic reads
+      leader: strong for money
+    flows:
+      - { edge: a-l, dots: 2 }
+      - { edge: b-f2, dots: 2 }
+    changes:
+      - "= A named guarantee per feature"
+
+  - title: Recap
+    kind: recap
+    body: >-
+      Eventual consistency is cheap and fine for many features. Users need at least read-your-writes
+      for their own changes and monotonic reads for stable pages. Strong consistency is for money,
+      stock and uniqueness, and inside a database, isolation and conditional updates prevent lost
+      updates.
+    flows:
+      - { edge: a-l, dots: 2 }
+      - { edge: l-f1, dots: 1 }
+      - { edge: l-f2, dots: 1 }
+      - { edge: b-f2, dots: 2 }
+    changes:
+      - "= Weak where safe, strong where it matters"
+
+takeaways:
+  - "**Eventual**: copies converge; fine for counters, feeds and search."
+  - "**Read-your-writes**: users always see their own changes."
+  - "**Monotonic reads**: a user never sees time go backwards (pin to one replica)."
+  - "**Strong/linearizable** for balances, stock, uniqueness; costs latency and availability."
+  - Lost updates need **isolation** or a **conditional atomic update**.
+
+quiz:
+  - q: A user posts a comment and it is missing after refresh, then appears later. Which guarantee was violated?
+    options: [Monotonic reads, Read-your-writes, Linearizability of counters, Serializability]
+    answer: 1
+    why: The user did not see their own write, which is the read-your-writes guarantee.
+  - q: How do you give users monotonic reads with several replicas?
+    options:
+      - Read from a random replica each time
+      - Route each user consistently to the same replica
+      - Add a cache
+      - Use eventual consistency
+    answer: 1
+    why: Sticking to one replica means a user's view only moves forward as that replica catches up.
+  - q: Two requests read stock = 1 and both decrement it. What prevents overselling?
+    options:
+      - Read committed isolation
+      - "UPDATE … SET stock = stock - 1 WHERE stock > 0, checking rows affected"
+      - A cache
+      - A read replica
+    answer: 1
+    why: The conditional update is atomic; only one request finds stock > 0 and the other updates zero rows.
+  - q: Which feature needs strong consistency?
+    options:
+      [
+        Video view counts,
+        Checking that a username is not taken,
+        Trending hashtags,
+        Search suggestions,
+      ]
+    answer: 1
+    why: Two people must not register the same username, so the check needs the latest state.
+
+interview:
+  ask:
+    - What happens if this screen shows data a few seconds old?
+    - Must users immediately see their own changes?
+    - Which values must never be wrong (money, stock, uniqueness)?
+  say:
+    - "Profile reads are eventually consistent from followers, except right after a user edits, when we read from the leader for 10 seconds."
+    - "Stock is decremented with a conditional UPDATE so two checkouts can't both take the last item."
+    - "Usernames have a unique constraint on the leader, so the check is strongly consistent."
+  followUps:
+    - q: How do you implement read-your-writes with a cache in front?
+      a: Update or delete the user's cache entry when they write, and serve their next reads from the leader (or with the version they wrote) until replicas catch up.
+    - q: What is the difference between serializable and linearizable?
+      a: Serializable is about transactions on one database behaving as if run one after another. Linearizable is about single operations on replicated data appearing instantaneous and in real-time order. A system can provide either, both or neither.
+    - q: Why not make everything strongly consistent?
+      a: It costs latency, read scalability and availability during failures. Most data doesn't need it, so paying everywhere would make the whole product slower and more fragile.
+  redFlags:
+    - Saying "eventually consistent" without saying which data and for how long.
+    - Read-modify-write on stock without a lock or conditional update.
+    - Treating every read the same way.
+  numbers:
+    - Follower lag is usually milliseconds, but can reach seconds under load.

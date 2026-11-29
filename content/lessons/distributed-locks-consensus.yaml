@@ -1,0 +1,212 @@
+title: Locks, leases and consensus
+hook: Getting many machines to agree that only one of them is in charge is harder than it looks.
+minutes: 9
+learn:
+  - Why "run it once" breaks with two workers
+  - Simple locks and why they need an expiry
+  - How a paused process breaks a lease
+  - Fencing tokens that make storage reject stale holders
+  - What consensus systems give you, and when to avoid locks
+
+diagram:
+  nodes:
+    - { id: w1, type: worker, label: Worker 1, x: 0, y: 0 }
+    - { id: w2, type: worker, label: Worker 2, x: 0, y: 2 }
+    - { id: lock, type: coordination, label: Lock service, sub: etcd / ZooKeeper, x: 1, y: 1 }
+    - { id: store, type: sql_db, label: Payouts DB, x: 2, y: 1 }
+  edges:
+    - { id: w1-lock, from: w1, to: lock, label: acquire }
+    - { id: w2-lock, from: w2, to: lock, label: acquire }
+    - { id: w1-store, from: w1, to: store, label: write }
+    - { id: w2-store, from: w2, to: store, label: write }
+
+steps:
+  - title: The job that must run once
+    kind: setup
+    body: >-
+      A nightly job pays sellers. You run it on two workers so a crash does not skip a night. Without
+      coordination, both run, and every seller is paid twice.
+    add: [w1, w2, store]
+    status: { store: hot }
+    badges:
+      store: { text: "payout × 2", tone: bad }
+    flows:
+      - { edge: w1-store, dots: 2, tone: bad }
+      - { edge: w2-store, dots: 2, tone: bad }
+    changes:
+      - "! Two workers, no coordination = double work"
+
+  - title: Take a lock first
+    kind: technique
+    body: >-
+      Each worker tries to take a lock named `payouts-2024-05-01`. Only one succeeds and runs the job;
+      the other sees it is taken and stands by. For simple cases a database row lock or a Redis
+      `SET key value NX` works.
+    add: [lock]
+    status: {}
+    badges:
+      lock: { text: "held by worker 1", tone: good }
+      w2: standing by
+    flows:
+      - { edge: w1-lock, dots: 1, tone: good }
+      - { edge: w2-lock, dots: 1, tone: warn }
+      - { edge: w1-store, dots: 2 }
+    changes:
+      - "+ Lock before running the job"
+
+  - title: The holder crashes
+    kind: problem
+    body: >-
+      Worker 1 takes the lock and then its machine dies. The lock is never released, so worker 2 waits
+      forever and nobody is paid. A lock needs an **expiry**: make it a **lease** that lasts, say, 30
+      seconds and that the holder keeps renewing while it works.
+    status: { w1: down }
+    badges:
+      lock: { text: "lease 30 s · renew every 10 s", tone: good }
+    flows:
+      - { edge: w2-lock, dots: 1 }
+    changes:
+      - "! A lock without expiry outlives its holder"
+      - "+ Lease: expires unless renewed"
+
+  - title: "Case: the pause that breaks the lease"
+    kind: case
+    body: >-
+      Worker 1 holds the lease and freezes for 40 seconds (a long garbage-collection pause or a slow
+      disk). The lease expires and worker 2 takes it, correctly. Then worker 1 wakes up, still believing
+      it holds the lock, and writes payouts. Both are now writing. Expiry alone cannot stop a holder
+      that does not know it has lost the lease.
+    status: { w1: hot, store: hot }
+    badges:
+      w1: { text: "paused 40 s · still thinks it holds it", tone: bad }
+      lock: "lease → worker 2"
+      store: { text: two writers, tone: bad }
+    flows:
+      - { edge: w1-store, dots: 2, tone: bad }
+      - { edge: w2-store, dots: 2 }
+    changes:
+      - "! A paused holder wakes up and writes"
+
+  - title: Fencing tokens
+    kind: technique
+    body: >-
+      Each time the lease is granted, the lock service hands out a number that always increases: 33 to
+      worker 1, then 34 to worker 2. Every write carries its token, and the storage **rejects any write
+      with a token lower than one it has already seen**. Worker 1's late write with token 33 bounces.
+    status: {}
+    badges:
+      w1: { text: "write token 33 → rejected", tone: bad }
+      w2: { text: "token 34", tone: good }
+      store: { text: "highest seen: 34", tone: good }
+    flows:
+      - { edge: w1-store, dots: 1, tone: bad }
+      - { edge: w2-store, dots: 2, tone: good }
+    changes:
+      - "+ Increasing token per lease"
+      - "= Storage fences off stale holders"
+
+  - title: Consensus underneath
+    kind: technique
+    body: >-
+      Who decides who holds the lease, if the lock service itself can fail? Systems such as **etcd**
+      and **ZooKeeper** run a **consensus** protocol (Raft or Zab) on 3 or 5 nodes: a change is accepted
+      once a **majority** agree. They survive a minority of failures, never disagree, and provide leases,
+      leader election and watches.
+    status: { lock: focus }
+    badges:
+      lock: { text: "5 nodes · survives 2 failures", tone: good }
+    flows:
+      - { edge: w1-lock, dots: 1 }
+      - { edge: w2-lock, dots: 1 }
+    changes:
+      - "# Majority of 2f+1 nodes tolerates f failures"
+      - "+ Leases, leader election, watches"
+
+  - title: Prefer designs without locks
+    kind: tradeoff
+    body: >-
+      Locks add latency, a dependency and tricky failure modes. Redis-based locks are weaker than
+      consensus-based ones when nodes fail. Often you can avoid them: give each worker its **own
+      partition** of the work, make the operation **idempotent** (pay seller X for date D only once,
+      enforced by a unique constraint), or use a conditional write.
+    status: {}
+    badges:
+      store: { text: "unique(seller, date)", tone: good }
+    flows:
+      - { edge: w1-store, dots: 2 }
+      - { edge: w2-store, dots: 2 }
+    changes:
+      - "# Partition the work · make it idempotent · conditional writes"
+
+  - title: Recap
+    kind: recap
+    body: >-
+      Use leases, not plain locks, so crashed holders release automatically. Leases alone fail when a
+      holder pauses, so protect the resource with fencing tokens. Build on a consensus system when you
+      truly need coordination, and design it away when you can.
+    flows:
+      - { edge: w1-lock, dots: 1 }
+      - { edge: w2-lock, dots: 1 }
+      - { edge: w2-store, dots: 2, tone: good }
+    changes:
+      - "= Lease + fencing token + idempotent writes"
+
+takeaways:
+  - "A lock needs an **expiry**: use a renewable **lease**."
+  - A **paused** holder can outlive its lease and still write.
+  - "**Fencing tokens** let storage reject writes from stale holders."
+  - "**Consensus** systems (etcd, ZooKeeper) agree by majority and survive minority failures."
+  - Prefer **partitioning, idempotency and conditional writes** over locks.
+
+quiz:
+  - q: A worker holding a lock crashes. Why doesn't the system stall forever?
+    options:
+      - The worker releases it on crash
+      - The lock is a lease with an expiry
+      - The database deletes it
+      - Another worker forces it
+    answer: 1
+    why: Leases expire unless renewed, so a dead holder automatically gives up the lock.
+  - q: What do fencing tokens protect against?
+    options:
+      - Two workers acquiring the lock at the same instant
+      - A holder that paused past its lease writing stale data
+      - Network partitions of the lock service
+      - Slow lock acquisition
+    answer: 1
+    why: Storage remembers the highest token and rejects writes with older ones, so a stale holder's writes fail.
+  - q: An etcd cluster has 5 nodes. How many can fail while it keeps working?
+    options: ["1", "2", "3", "4"]
+    answer: 1
+    why: A majority of 3 must remain, so it tolerates 2 failures.
+  - q: What often removes the need for a distributed lock on a payout job?
+    options:
+      - A faster lock service
+      - A unique constraint on (seller, date) so a payout can only be recorded once
+      - More workers
+      - A longer lease
+    answer: 1
+    why: Idempotent writes make duplicate runs harmless, so exclusive access is no longer required.
+
+interview:
+  ask:
+    - What goes wrong if two instances run this at the same time?
+    - Can the work be partitioned or made idempotent instead?
+    - How long does the protected work take?
+  say:
+    - "The scheduler takes a 30 second lease in etcd and renews it; the lease's revision is used as a fencing token on every write."
+    - "Payouts also have a unique constraint on (seller_id, date), so even a double run can't pay twice."
+    - "I'd avoid the lock entirely if each worker can own a shard of sellers."
+  followUps:
+    - q: Is a Redis lock good enough?
+      a: For efficiency (avoiding duplicate work where duplicates are harmless), yes. For correctness, a single Redis node can lose the lock on failover, so use a consensus-based service with fencing, or make the operation idempotent.
+    - q: How long should the lease be?
+      a: Long enough to survive normal hiccups, short enough that failover is quick, with renewals well inside the lease (for example lease 30 s, renew every 10 s). The work must stop or be fenced if renewal fails.
+    - q: How does leader election relate to locks?
+      a: Leader election is a lock on the leader role. Candidates try to take a lease, the winner leads and renews it, and others watch for it to expire.
+  redFlags:
+    - Locks without expiry.
+    - Leases without fencing for correctness-critical writes.
+    - Reaching for a distributed lock when a unique constraint would do.
+  numbers:
+    - A consensus cluster of 2f+1 nodes tolerates f failures (3 nodes → 1, 5 nodes → 2).

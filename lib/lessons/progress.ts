@@ -2,7 +2,8 @@
 
 import { useLiveQuery } from "dexie-react-hooks";
 import { db } from "@/lib/db/dexie";
-import type { LessonProgress } from "@/lib/schema";
+import type { LessonProgress, QuizReview } from "@/lib/schema";
+import { afterAnswer, reviewId } from "./review";
 
 /** Saves the step the learner is on; never lowers maxStep or clears completion. */
 export async function saveLessonStep(slug: string, step: number): Promise<void> {
@@ -57,4 +58,17 @@ export function useAllLessonProgress(): Record<string, LessonProgress> | null {
     [],
     null,
   );
+}
+
+/** Schedules (or retires) a quick-check question for review after an answer. */
+export async function recordQuizAnswer(slug: string, index: number, correct: boolean) {
+  const id = reviewId(slug, index);
+  const prev = await db().quizReviews.get(id);
+  const next = afterAnswer(prev, slug, index, correct, Date.now());
+  if (next) await db().quizReviews.put(next);
+  else if (prev) await db().quizReviews.delete(id);
+}
+
+export function useQuizReviews(): QuizReview[] | null {
+  return useLiveQuery(() => db().quizReviews.toArray(), [], null);
 }

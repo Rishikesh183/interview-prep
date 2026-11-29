@@ -5,7 +5,8 @@ import Link from "next/link";
 import { useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { useAllLessonProgress } from "@/lib/lessons/progress";
+import { useAllLessonProgress, useQuizReviews } from "@/lib/lessons/progress";
+import { isDue } from "@/lib/lessons/review";
 import type { ConceptSummary, LessonProgress, LessonSummary } from "@/lib/schema";
 import { cn } from "@/lib/utils";
 
@@ -24,6 +25,8 @@ const normalize = (value: string) => value.toLowerCase().replace(/[\s_-]+/g, "")
 
 export function CourseMap({ modules }: { modules: CourseMapModule[] }) {
   const progress = useAllLessonProgress() ?? {};
+  const reviews = useQuizReviews() ?? [];
+  const due = reviews.filter((r) => isDue(r, Date.now())).length;
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState<Filter>("all");
 
@@ -124,8 +127,21 @@ export function CourseMap({ modules }: { modules: CourseMapModule[] }) {
             </Button>
           ))}
         </div>
-        <span className="text-muted-foreground ml-auto font-mono text-xs" aria-live="polite">
-          {completed}/{lessons.length} lessons done
+        <span className="ml-auto flex items-center gap-3 font-mono text-xs" aria-live="polite">
+          <Link
+            href="/learn/review"
+            className={cn(
+              "rounded-full border-[1.5px] px-2.5 py-0.5",
+              due
+                ? "border-[var(--ink)] bg-[var(--kind-problem)] font-semibold"
+                : "text-muted-foreground border-[var(--line-strong)]",
+            )}
+          >
+            Review{due ? ` · ${due} due` : ""}
+          </Link>
+          <span className="text-muted-foreground">
+            {completed}/{lessons.length} lessons done
+          </span>
         </span>
       </div>
 

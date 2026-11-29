@@ -9,6 +9,7 @@ import {
   type Progress,
   type LocalDraft,
   type LessonProgress,
+  type QuizReview,
 } from "@/lib/schema";
 
 export const SandboxContentSchema = z.object({
@@ -46,6 +47,8 @@ class ArenaDB extends Dexie {
   drafts!: EntityTable<LocalDraft, "id">;
   /** Learn tab: step-through lesson progress (local only). */
   lessons!: EntityTable<LessonProgress, "slug">;
+  /** Learn tab: missed quick-check questions scheduled for review (local only). */
+  quizReviews!: EntityTable<QuizReview, "id">;
 
   constructor() {
     super("sysdesign-arena");
@@ -80,6 +83,7 @@ class ArenaDB extends Dexie {
     });
     this.version(6).stores({ drafts: "id, userId, problemId, [userId+problemId]" });
     this.version(7).stores({ lessons: "slug, updatedAt" });
+    this.version(8).stores({ quizReviews: "id, slug, dueAt" });
   }
 }
 

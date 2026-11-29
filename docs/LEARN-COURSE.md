@@ -18,6 +18,15 @@ Each lesson page has four parts:
 Progress (current step, furthest step, completion, best quiz score) is local-only, in the Dexie
 `lessons` table (version 7). It is not synced.
 
+**Review** (`/learn/review`): every quick-check question answered wrong is saved in the Dexie
+`quizReviews` table (version 8) and is due immediately. Answering it correctly in review pushes it
+out 1, then 3, then 7 days; one more correct answer retires it, and a wrong answer starts over
+(`lib/lessons/review.ts`). The course map shows how many are due.
+
+**Mock interviews** (module "Mock interviews") are lessons whose steps carry a `stage` label and a
+`yourTurn` question. Until the learner reveals the answer, the narration is hidden and the diagram
+stays on the previous step.
+
 ## Phases
 
 | Phase | Scope | Status |
@@ -26,7 +35,7 @@ Progress (current step, furthest step, completion, best quiz score) is local-onl
 | 2 | Convert the rest of module 01–02 (scalability basics, estimation, API design, CDN, cache stampede, indexing, search indexes) | done |
 | 3 | Modules 03–04 (data and consistency) | done |
 | 4 | Modules 05–07 (async, resilience, frontend) | done |
-| 5 | Interview extras: new topics not yet covered (e.g. proxies and DNS, auth and sessions, multi-region, deployment strategies), a "mock interview" walk through a whole design, spaced-repetition review of quiz misses | next |
+| 5 | Interview extras: new topics (DNS and proxies, auth and sessions, multi-region, deployment strategies), a mock interview (news feed) with "your turn" steps, spaced review of quiz misses | done |
 
 ## Authoring a lesson
 
@@ -61,6 +70,8 @@ steps:
     metrics: [{ label: p99, value: 900 ms, tone: bad }]
     changes: ["+ added", "~ changed", "! warning", "= result", "# note"]
     tip: The one sentence to remember.
+    stage: "Stage 2 of 6 · Estimation · ~5 min"   # optional, mock interviews
+    yourTurn: A question answered before the step is revealed.   # optional
 
 takeaways: [...]
 quiz: [{ q, options (2–4), answer (index), why }]

@@ -37,4 +37,9 @@ export const CONCEPT_SLUGS = [
   "frontend-state-and-contracts",
   "frontend-performance",
   "frontend-recovery-and-offline",
+  "dns-and-proxies",
+  "auth-and-sessions",
+  "multi-region",
+  "deployment-strategies",
+  "mock-interview-news-feed",
 ] as const;

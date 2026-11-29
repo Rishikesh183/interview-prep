@@ -31,7 +31,7 @@ export function QuickCheck({ slug, quiz }: { slug: string; quiz: QuizQuestion[] 
     <section id="quick-check" aria-labelledby="quick-check-title" className="scroll-mt-6 space-y-4">
       <div className="flex flex-wrap items-end justify-between gap-2">
         <div>
-          <h2 id="quick-check-title" className="font-mono text-xl font-semibold">
+          <h2 id="quick-check-title" className="text-xl font-semibold tracking-tight">
             Quick check
           </h2>
           <p className="text-muted-foreground text-sm">
@@ -39,7 +39,7 @@ export function QuickCheck({ slug, quiz }: { slug: string; quiz: QuizQuestion[] 
           </p>
         </div>
         {progress?.quizBest !== undefined && (
-          <span className="text-muted-foreground font-mono text-xs">
+          <span className="text-muted-foreground text-xs">
             best: {progress.quizBest}/{progress.quizTotal ?? quiz.length}
           </span>
         )}
@@ -57,8 +57,8 @@ export function QuickCheck({ slug, quiz }: { slug: string; quiz: QuizQuestion[] 
         ))}
       </ol>
       {done && (
-        <div className="paper-card lesson-rise flex flex-wrap items-center justify-between gap-3 p-4">
-          <p className="font-mono">
+        <div className="lx-card lesson-rise flex flex-wrap items-center justify-between gap-3 p-4">
+          <p>
             <b className="text-lg">
               {correct}/{quiz.length}
             </b>{" "}
@@ -70,7 +70,7 @@ export function QuickCheck({ slug, quiz }: { slug: string; quiz: QuizQuestion[] 
             {correct < quiz.length && (
               <>
                 {" "}
-                <Link href="/learn/review" className="text-[var(--rust)] underline">
+                <Link href="/learn/review" className="text-[var(--lx-accent)] underline">
                   Misses are saved for review.
                 </Link>
               </>

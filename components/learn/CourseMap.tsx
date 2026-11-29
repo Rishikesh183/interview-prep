@@ -1,6 +1,15 @@
 "use client";
 
-import { ArrowRight, BookOpen, CheckCircle2, PlayCircle, Search } from "lucide-react";
+import {
+  ArrowRight,
+  BookOpen,
+  CheckCircle2,
+  Clock,
+  Layers,
+  RotateCcw,
+  Search,
+  Sparkles,
+} from "lucide-react";
 import Link from "next/link";
 import { useState } from "react";
 import { Button } from "@/components/ui/button";
@@ -57,51 +66,76 @@ export function CourseMap({ modules }: { modules: CourseMapModule[] }) {
     .filter((m) => m.items.length);
 
   return (
-    <div className="space-y-10">
+    <div className="space-y-12">
       {/* Hero */}
-      <div className="grid gap-6 lg:grid-cols-[1.4fr_1fr] lg:items-end">
-        <div className="space-y-3">
-          <p className="font-mono text-xs tracking-widest text-[var(--rust)] uppercase">
-            The SysDesign course
+      <div className="grid gap-6 lg:grid-cols-[1.4fr_1fr] lg:items-center">
+        <div className="space-y-4">
+          <p className="inline-flex items-center gap-1.5 rounded-full bg-[var(--lx-accent-soft)] px-3 py-1 text-xs font-medium text-[var(--lx-accent)]">
+            <Sparkles className="size-3.5" aria-hidden="true" /> Interactive system design course
           </p>
-          <h1 className="font-mono text-3xl leading-tight font-semibold tracking-tight sm:text-4xl">
-            Learn system design one step at a time.
+          <h1 className="text-3xl leading-tight font-bold tracking-tight sm:text-4xl">
+            See how systems behave, then explain them in the interview.
           </h1>
-          <p className="max-w-xl text-[15px] text-[var(--ink-soft)]">
-            Each interactive lesson is a diagram you step through: watch requests move, see what
-            breaks, then fix it. Every topic ends with a quick check and an interview corner, so you
-            know what to ask, what to say and which follow-ups to expect.
+          <p className="max-w-xl text-[15px] leading-relaxed text-[var(--lx-ink-soft)]">
+            Every lesson is a live diagram you step through: requests flow, parts fail, and each fix
+            appears on the board. Finish with a quick check and an interview corner covering what to
+            ask, what to say and the follow-ups to expect.
           </p>
-          <p className="text-muted-foreground font-mono text-xs">
-            {modules.length} modules · {lessons.length} interactive lessons · {steps} steps ·{" "}
-            {all.length} concepts
-          </p>
+          <dl className="flex flex-wrap gap-2 text-xs">
+            {(
+              [
+                [modules.length, "modules"],
+                [lessons.length, "lessons"],
+                [steps, "steps"],
+              ] as const
+            ).map(([n, label]) => (
+              <div
+                key={label}
+                className="flex items-baseline gap-1 rounded-lg border border-[var(--lx-line)] bg-[var(--lx-surface)] px-2.5 py-1"
+              >
+                <dt className="sr-only">{label}</dt>
+                <dd className="font-semibold tabular-nums">{n}</dd>
+                <span aria-hidden="true" className="text-muted-foreground">
+                  {label}
+                </span>
+              </div>
+            ))}
+          </dl>
         </div>
         {resume && (
           <Link
             href={`/learn/${resume.item.slug}`}
-            className="paper-card group block p-5 transition-transform hover:-translate-y-0.5"
+            className="group block rounded-2xl focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-[var(--lx-accent)]"
           >
-            <p className="font-mono text-[11px] tracking-widest text-[var(--rust)] uppercase">
-              {resume.label}
-            </p>
-            <p className="mt-1 font-mono text-lg font-semibold">{resume.item.title}</p>
-            <p className="text-muted-foreground mt-1 line-clamp-2 text-sm">
-              {resume.item.lesson?.hook}
-            </p>
-            {resume.p && resume.item.lesson && (
-              <Bar value={(resume.p.maxStep + 1) / resume.item.lesson.steps} className="mt-3" />
-            )}
-            <span className="mt-3 inline-flex items-center gap-1 text-sm font-medium">
-              {resume.p ? `Step ${resume.p.step + 1} of ${resume.item.lesson?.steps}` : "Begin"}
-              <ArrowRight className="size-4 transition-transform group-hover:translate-x-1" />
-            </span>
+            <article className="lx-card lx-hover relative overflow-hidden p-5">
+              <span
+                aria-hidden="true"
+                className="absolute inset-y-0 left-0 w-1.5 bg-[var(--lx-accent)]"
+              />
+              <p className="text-xs font-semibold tracking-wide text-[var(--lx-accent)] uppercase">
+                {resume.label}
+              </p>
+              <h2 className="mt-1 text-lg font-semibold tracking-tight">{resume.item.title}</h2>
+              <p className="text-muted-foreground mt-1 line-clamp-2 text-sm">
+                {resume.item.lesson?.hook}
+              </p>
+              {resume.p && resume.item.lesson && (
+                <Bar value={(resume.p.maxStep + 1) / resume.item.lesson.steps} className="mt-4" />
+              )}
+              <p className="mt-4 inline-flex items-center gap-1 text-sm font-medium text-[var(--lx-accent)]">
+                {resume.p ? `Step ${resume.p.step + 1} of ${resume.item.lesson?.steps}` : "Begin"}
+                <ArrowRight
+                  className="size-4 transition-transform group-hover:translate-x-1"
+                  aria-hidden="true"
+                />
+              </p>
+            </article>
           </Link>
         )}
       </div>
 
       {/* Search + filters */}
-      <div className="flex flex-wrap items-center gap-3">
+      <div className="lx-card-soft flex flex-wrap items-center gap-3 p-2">
         <div className="relative w-full max-w-sm">
           <Search className="text-muted-foreground pointer-events-none absolute top-1/2 left-3 size-4 -translate-y-1/2" />
           <Input
@@ -110,37 +144,37 @@ export function CourseMap({ modules }: { modules: CourseMapModule[] }) {
             placeholder="Search caching, sharding, fan-out…"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            className="bg-[var(--card)] pl-9"
+            className="bg-[var(--lx-surface)] pl-9"
           />
         </div>
-        <div className="flex flex-wrap gap-1">
+        <div className="flex flex-wrap gap-1" role="group" aria-label="Filter lessons">
           {FILTERS.map(([value, label]) => (
             <Button
               key={value}
               size="sm"
-              variant={filter === value ? "secondary" : "ghost"}
+              variant={filter === value ? "default" : "ghost"}
               aria-pressed={filter === value}
               onClick={() => setFilter(value)}
-              className={cn(filter === value && "border-[1.5px] border-[var(--ink)]")}
             >
               {label}
             </Button>
           ))}
         </div>
-        <span className="ml-auto flex items-center gap-3 font-mono text-xs" aria-live="polite">
+        <span className="ml-auto flex items-center gap-3 pr-2 text-xs" aria-live="polite">
           <Link
             href="/learn/review"
             className={cn(
-              "rounded-full border-[1.5px] px-2.5 py-0.5",
+              "inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 font-medium",
               due
-                ? "border-[var(--ink)] bg-[var(--kind-problem)] font-semibold"
-                : "text-muted-foreground border-[var(--line-strong)]",
+                ? "bg-[var(--kind-problem)] text-[var(--tone-bad)]"
+                : "text-muted-foreground hover:bg-[var(--lx-surface)]",
             )}
           >
+            <RotateCcw className="size-3.5" aria-hidden="true" />
             Review{due ? ` · ${due} due` : ""}
           </Link>
-          <span className="text-muted-foreground">
-            {completed}/{lessons.length} lessons done
+          <span className="text-muted-foreground tabular-nums">
+            {completed}/{lessons.length} done
           </span>
         </span>
       </div>
@@ -150,25 +184,32 @@ export function CourseMap({ modules }: { modules: CourseMapModule[] }) {
         const done = moduleLessons.filter((i) => progress[i.slug]?.completedAt).length;
         return (
           <section key={m.id} aria-labelledby={`module-${m.id}`} className="space-y-4">
-            <div className="flex flex-wrap items-end gap-x-4 gap-y-1 border-b-[1.5px] border-[var(--ink)] pb-2">
-              <span className="font-mono text-4xl leading-none font-bold text-[var(--rust)]">
-                {String(m.n + 1).padStart(2, "0")}
+            <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
+              <span
+                aria-hidden="true"
+                className="flex size-10 shrink-0 items-center justify-center rounded-xl bg-[var(--lx-accent-soft)] text-sm font-bold text-[var(--lx-accent)] tabular-nums"
+              >
+                {m.n + 1}
               </span>
               <div className="min-w-0 flex-1">
-                <h2 id={`module-${m.id}`} className="font-mono text-xl font-semibold">
+                <h2 id={`module-${m.id}`} className="text-xl font-semibold tracking-tight">
+                  <span className="sr-only">Module {m.n + 1}: </span>
                   {m.title}
                 </h2>
                 <p className="text-muted-foreground text-sm">{m.blurb}</p>
               </div>
               {moduleLessons.length > 0 && (
-                <span className="text-muted-foreground font-mono text-xs">
-                  {done}/{moduleLessons.length} interactive done
-                </span>
+                <div className="flex w-40 flex-col gap-1">
+                  <span className="text-muted-foreground text-right text-xs tabular-nums">
+                    {done} of {moduleLessons.length} done
+                  </span>
+                  <Bar value={done / moduleLessons.length} />
+                </div>
               )}
             </div>
             <ul className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
               {m.items.map((item) => (
-                <li key={item.slug}>
+                <li key={item.slug} className="grid">
                   <Tile item={item} progress={progress[item.slug]} />
                 </li>
               ))}
@@ -178,7 +219,7 @@ export function CourseMap({ modules }: { modules: CourseMapModule[] }) {
       })}
 
       {!shown.length && (
-        <p className="text-muted-foreground paper-card-soft border-dashed p-6 text-sm">
+        <p className="text-muted-foreground lx-card-soft p-6 text-sm">
           Nothing matches “{query}”. Try a single word such as cache, queue or shard.
         </p>
       )}
@@ -186,52 +227,67 @@ export function CourseMap({ modules }: { modules: CourseMapModule[] }) {
   );
 }
 
+/** A single-destination card: the link wraps the article (no other controls inside). */
 function Tile({ item, progress }: { item: CourseItem; progress?: LessonProgress }) {
   const lesson = item.lesson;
   const done = !!progress?.completedAt;
   return (
     <Link
       href={`/learn/${item.slug}`}
-      className={cn(
-        "group flex h-full flex-col gap-2 p-4 transition-transform hover:-translate-y-0.5",
-        lesson ? "paper-card" : "paper-card-soft hover:border-[var(--ink)]",
-      )}
+      className="group grid rounded-2xl focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-[var(--lx-accent)]"
     >
-      <div className="flex items-center justify-between gap-2">
-        {lesson ? (
-          <span className="inline-flex items-center gap-1 rounded-full border-[1.5px] border-[var(--ink)] bg-[var(--kind-technique)] px-2 py-0.5 font-mono text-[10px] font-semibold uppercase">
-            <PlayCircle className="size-3" /> Interactive · {lesson.steps} steps · {lesson.minutes}{" "}
-            min
-          </span>
-        ) : (
-          <span className="text-muted-foreground inline-flex items-center gap-1 font-mono text-[10px] uppercase">
-            <BookOpen className="size-3" /> Reading card
-          </span>
-        )}
-        {done && <CheckCircle2 className="size-5 text-[var(--tone-good)]" aria-label="Completed" />}
-      </div>
-      <span className="font-mono font-semibold">{item.title}</span>
-      <p className="line-clamp-3 text-sm text-[var(--ink-soft)]">{lesson?.hook ?? item.summary}</p>
-      <div className="mt-auto space-y-2 pt-1">
-        {lesson && progress && !done && <Bar value={(progress.maxStep + 1) / lesson.steps} />}
-        {progress?.quizBest !== undefined && (
-          <p className="text-muted-foreground font-mono text-[10px]">
-            quick check {progress.quizBest}/{progress.quizTotal}
-          </p>
-        )}
-        <div className="flex flex-wrap gap-1">
-          {item.kind === "pattern" && (
-            <span className="rounded bg-[var(--kind-case)] px-1.5 py-0.5 text-[10px]">
-              interview pattern
+      <article className="lx-card lx-hover flex flex-col gap-2 p-4">
+        <p className="text-muted-foreground flex items-center gap-3 text-xs">
+          {lesson ? (
+            <>
+              <span className="inline-flex items-center gap-1">
+                <Layers className="size-3.5" aria-hidden="true" /> {lesson.steps} steps
+              </span>
+              <span className="inline-flex items-center gap-1">
+                <Clock className="size-3.5" aria-hidden="true" /> {lesson.minutes} min
+              </span>
+            </>
+          ) : (
+            <span className="inline-flex items-center gap-1">
+              <BookOpen className="size-3.5" aria-hidden="true" /> Reading card
             </span>
           )}
-          {item.tags.map((t) => (
-            <span key={t} className="bg-muted rounded px-1.5 py-0.5 text-[10px]">
-              {t}
+          {done && (
+            <span className="ml-auto inline-flex items-center gap-1 font-medium text-[var(--tone-good)]">
+              <CheckCircle2 className="size-4" aria-hidden="true" /> Done
             </span>
-          ))}
-        </div>
-      </div>
+          )}
+        </p>
+        <h3 className="font-semibold tracking-tight group-hover:text-[var(--lx-accent)]">
+          {item.title}
+        </h3>
+        <p className="line-clamp-3 text-sm text-[var(--lx-ink-soft)]">
+          {lesson?.hook ?? item.summary}
+        </p>
+        <footer className="mt-auto space-y-2 pt-2">
+          {lesson && progress && !done && <Bar value={(progress.maxStep + 1) / lesson.steps} />}
+          {progress?.quizBest !== undefined && (
+            <p className="text-muted-foreground text-xs tabular-nums">
+              Quick check best: {progress.quizBest}/{progress.quizTotal}
+            </p>
+          )}
+          <div className="flex flex-wrap gap-1">
+            {item.kind === "pattern" && (
+              <span className="rounded-md bg-[var(--kind-tradeoff)] px-1.5 py-0.5 text-[11px]">
+                interview pattern
+              </span>
+            )}
+            {item.tags.map((t) => (
+              <span
+                key={t}
+                className="text-muted-foreground rounded-md bg-[var(--lx-sunken)] px-1.5 py-0.5 text-[11px]"
+              >
+                {t}
+              </span>
+            ))}
+          </div>
+        </footer>
+      </article>
     </Link>
   );
 }
@@ -239,17 +295,15 @@ function Tile({ item, progress }: { item: CourseItem; progress?: LessonProgress 
 function Bar({ value, className }: { value: number; className?: string }) {
   return (
     <div
-      className={cn(
-        "h-2 overflow-hidden rounded-full border border-[var(--ink)] bg-[var(--sheet)]",
-        className,
-      )}
+      className={cn("h-1.5 overflow-hidden rounded-full bg-[var(--lx-line)]", className)}
       role="progressbar"
+      aria-label="Progress"
       aria-valuenow={Math.round(value * 100)}
       aria-valuemin={0}
       aria-valuemax={100}
     >
       <div
-        className="h-full bg-[var(--rust)] transition-all"
+        className="h-full rounded-full bg-[var(--lx-accent)] transition-all"
         style={{ width: `${Math.min(100, value * 100)}%` }}
       />
     </div>

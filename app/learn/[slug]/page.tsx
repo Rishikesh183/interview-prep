@@ -47,7 +47,7 @@ export default async function ConceptPage({ params }: Params) {
         <Section title="Related">
           {related.map((c) => (
             <li key={c.slug}>
-              <Link href={`/learn/${c.slug}`} className="text-[var(--rust)] hover:underline">
+              <Link href={`/learn/${c.slug}`} className="text-[var(--lx-accent)] hover:underline">
                 {c.title}
               </Link>
             </li>
@@ -58,7 +58,7 @@ export default async function ConceptPage({ params }: Params) {
         <Section title="Practise it">
           {usedBy.map((p) => (
             <li key={p.id}>
-              <Link href={`/problems/${p.id}`} className="text-[var(--rust)] hover:underline">
+              <Link href={`/problems/${p.id}`} className="text-[var(--lx-accent)] hover:underline">
                 {p.number}. {p.title}
               </Link>
             </li>
@@ -69,13 +69,13 @@ export default async function ConceptPage({ params }: Params) {
   );
 
   return (
-    <div className="learn-paper min-h-screen">
+    <div className="learn-theme min-h-screen">
       <AppHeader />
       <main className="mx-auto max-w-6xl space-y-12 px-4 py-8">
         <header className="space-y-3">
           <Link
             href="/learn"
-            className="text-muted-foreground hover:text-foreground inline-flex items-center gap-1 font-mono text-xs"
+            className="text-muted-foreground hover:text-foreground inline-flex items-center gap-1 text-xs"
           >
             <ArrowLeft className="size-3" /> Course
             {pos.module && (
@@ -85,13 +85,11 @@ export default async function ConceptPage({ params }: Params) {
               </>
             )}
           </Link>
-          <h1 className="font-mono text-3xl font-semibold tracking-tight">
-            {lesson?.title ?? card.title}
-          </h1>
-          <p className="max-w-2xl text-[15px] text-[var(--ink-soft)]">
+          <h1 className="text-3xl font-bold tracking-tight">{lesson?.title ?? card.title}</h1>
+          <p className="max-w-2xl text-[15px] text-[var(--lx-ink-soft)]">
             {lesson?.hook ?? card.summary}
           </p>
-          <div className="flex flex-wrap items-center gap-2 font-mono text-[11px]">
+          <div className="flex flex-wrap items-center gap-2 text-[11px]">
             {lesson ? (
               <>
                 <Chip>
@@ -114,14 +112,14 @@ export default async function ConceptPage({ params }: Params) {
             ))}
           </div>
           {lesson && (
-            <div className="paper-card-soft mt-2 p-4">
-              <h2 className="text-muted-foreground mb-2 font-mono text-[11px] font-semibold tracking-wider uppercase">
+            <div className="lx-card-soft mt-2 p-4">
+              <h2 className="text-muted-foreground mb-2 text-[11px] font-semibold tracking-wider uppercase">
                 You’ll learn
               </h2>
               <ul className="grid gap-1.5 text-sm sm:grid-cols-2">
                 {lesson.learn.map((l) => (
                   <li key={l} className="flex gap-2">
-                    <span className="text-[var(--rust)]">→</span>
+                    <span className="text-[var(--lx-accent)]">→</span>
                     {l}
                   </li>
                 ))}
@@ -135,8 +133,8 @@ export default async function ConceptPage({ params }: Params) {
             <LessonPlayer lesson={lesson} next={pos.next} />
             <QuickCheck slug={lesson.slug} quiz={lesson.quiz} />
             <InterviewCorner corner={lesson.interview} />
-            <details className="paper-card-soft group p-4">
-              <summary className="cursor-pointer font-mono text-sm font-semibold">
+            <details className="lx-card-soft group p-4">
+              <summary className="cursor-pointer text-sm font-semibold">
                 Cheat sheet: the full reference card
               </summary>
               <Markdown className="mt-4">{card.body}</Markdown>
@@ -145,13 +143,13 @@ export default async function ConceptPage({ params }: Params) {
           </>
         ) : (
           <div className="grid gap-8 lg:grid-cols-[1fr_260px]">
-            <article className="paper-card min-w-0 space-y-6 p-6">
-              <p className="rounded-lg border-[1.5px] border-dashed border-[var(--rust)] bg-[var(--sheet)] px-3 py-2 text-xs">
+            <article className="lx-card min-w-0 space-y-6 p-6">
+              <p className="rounded-lg border-l-4 border-[var(--lx-accent)] bg-[var(--lx-accent-soft)] px-3 py-2 text-xs">
                 This topic is a reading card for now. Its step-through lesson is on the way.
               </p>
               {card.graph && (
                 <div
-                  className={`${card.kind === "pattern" ? "h-[400px]" : "h-[300px]"} overflow-hidden rounded-lg border bg-[var(--sheet)]`}
+                  className={`${card.kind === "pattern" ? "h-[400px]" : "h-[300px]"} overflow-hidden rounded-lg border bg-[var(--lx-sunken)]`}
                 >
                   <GraphViewer graph={card.graph} />
                 </div>
@@ -164,11 +162,11 @@ export default async function ConceptPage({ params }: Params) {
 
         <nav
           aria-label="Course navigation"
-          className="flex flex-wrap justify-between gap-3 border-t-[1.5px] border-[var(--ink)] pt-4"
+          className="flex flex-wrap justify-between gap-3 border-t border-[var(--lx-line)] pt-4"
         >
           {pos.prev ? (
             <Link href={`/learn/${pos.prev.slug}`} className="group text-sm">
-              <span className="text-muted-foreground block font-mono text-[11px]">Previous</span>
+              <span className="text-muted-foreground block text-[11px]">Previous</span>
               <span className="inline-flex items-center gap-1 font-medium">
                 <ArrowLeft className="size-4 transition-transform group-hover:-translate-x-1" />
                 {pos.prev.title}
@@ -179,7 +177,7 @@ export default async function ConceptPage({ params }: Params) {
           )}
           {pos.next && (
             <Link href={`/learn/${pos.next.slug}`} className="group text-right text-sm">
-              <span className="text-muted-foreground block font-mono text-[11px]">
+              <span className="text-muted-foreground block text-[11px]">
                 Next {pos.next.interactive ? "· interactive" : ""}
               </span>
               <span className="inline-flex items-center gap-1 font-medium">
@@ -196,7 +194,7 @@ export default async function ConceptPage({ params }: Params) {
 
 function Chip({ children }: { children: React.ReactNode }) {
   return (
-    <span className="inline-flex items-center gap-1 rounded-full border-[1.5px] border-[var(--ink)] bg-[var(--card)] px-2 py-0.5">
+    <span className="inline-flex items-center gap-1 rounded-md bg-[var(--lx-accent-soft)] px-2 py-0.5 font-medium text-[var(--lx-accent)]">
       {children}
     </span>
   );
@@ -204,8 +202,8 @@ function Chip({ children }: { children: React.ReactNode }) {
 
 function Section({ title, children }: { title: string; children: React.ReactNode }) {
   return (
-    <div className="paper-card-soft p-4">
-      <h2 className="text-muted-foreground mb-2 font-mono text-[11px] font-semibold tracking-wider uppercase">
+    <div className="lx-card-soft p-4">
+      <h2 className="text-muted-foreground mb-2 text-[11px] font-semibold tracking-wider uppercase">
         {title}
       </h2>
       <ul className="space-y-1 text-sm">{children}</ul>

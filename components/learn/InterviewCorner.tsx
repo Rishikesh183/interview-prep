@@ -16,7 +16,7 @@ export function InterviewCorner({ corner }: { corner: Corner }) {
   return (
     <section aria-labelledby="interview-title" className="space-y-4">
       <div>
-        <h2 id="interview-title" className="font-mono text-xl font-semibold">
+        <h2 id="interview-title" className="text-xl font-semibold tracking-tight">
           Interview corner
         </h2>
         <p className="text-muted-foreground text-sm">
@@ -28,7 +28,7 @@ export function InterviewCorner({ corner }: { corner: Corner }) {
           <ul className="space-y-1.5 text-sm">
             {corner.ask.map((a, i) => (
               <li key={i} className="flex gap-2">
-                <span className="font-mono text-[var(--tone-normal)]">?</span>
+                <span className="text-[var(--tone-normal)]">?</span>
                 {a}
               </li>
             ))}
@@ -61,7 +61,7 @@ export function InterviewCorner({ corner }: { corner: Corner }) {
           <ul className="space-y-1.5 text-sm">
             {corner.redFlags.map((r, i) => (
               <li key={i} className="flex gap-2">
-                <span className="font-mono font-bold text-[var(--tone-bad)]">✕</span>
+                <span className="font-bold text-[var(--tone-bad)]">✕</span>
                 {r}
               </li>
             ))}
@@ -69,10 +69,10 @@ export function InterviewCorner({ corner }: { corner: Corner }) {
         </Panel>
         {corner.numbers.length > 0 && (
           <Panel icon={Calculator} title="Numbers to know" tint="var(--kind-insight)">
-            <ul className="space-y-1.5 font-mono text-[12.5px]">
+            <ul className="space-y-1.5 text-[12.5px]">
               {corner.numbers.map((n, i) => (
                 <li key={i} className="flex gap-2">
-                  <span className="text-[var(--rust)]">≈</span>
+                  <span className="text-[var(--lx-accent)]">≈</span>
                   {n}
                 </li>
               ))}
@@ -96,10 +96,10 @@ function Panel({
   children: React.ReactNode;
 }) {
   return (
-    <div className="paper-card-soft p-4">
-      <h3 className="mb-3 flex items-center gap-2 font-mono text-sm font-semibold">
+    <div className="lx-card-soft p-4">
+      <h3 className="mb-3 flex items-center gap-2 text-sm font-semibold">
         <span
-          className="flex size-7 items-center justify-center rounded-lg border-[1.5px] border-[var(--ink)]"
+          className="flex size-7 items-center justify-center rounded-lg border border-[var(--lx-line-strong)]"
           style={{ background: tint }}
         >
           <Icon className="size-4" />
@@ -119,17 +119,15 @@ function FlipCard({ q, a }: { q: string; a: string }) {
       onClick={() => setOpen((o) => !o)}
       aria-expanded={open}
       className={cn(
-        "flex min-h-36 flex-col gap-2 rounded-xl border-[1.5px] border-[var(--ink)] p-3 text-left text-sm transition-all hover:-translate-y-0.5",
-        open
-          ? "bg-[var(--card)] shadow-[3px_3px_0_var(--tone-good)]"
-          : "bg-[var(--sheet)] shadow-[3px_3px_0_var(--ink)]",
+        "flex min-h-36 flex-col gap-2 rounded-xl border border-[var(--lx-line-strong)] p-3 text-left text-sm transition-colors hover:border-[var(--lx-accent)]",
+        open ? "border-[var(--tone-good)] bg-[var(--lx-surface)]" : "bg-[var(--lx-sunken)]",
       )}
     >
       <span className="font-medium">{q}</span>
       {open ? (
-        <span className="lesson-rise text-[var(--ink-soft)]">{a}</span>
+        <span className="lesson-rise text-[var(--lx-ink-soft)]">{a}</span>
       ) : (
-        <span className="text-muted-foreground mt-auto font-mono text-[11px]">tap to reveal →</span>
+        <span className="text-muted-foreground mt-auto text-[11px]">tap to reveal →</span>
       )}
     </button>
   );

@@ -1,0 +1,281 @@
+title: "API design: REST and gRPC"
+hook: The API is the contract. Get it right and the boxes behind it can change freely.
+minutes: 10
+learn:
+  - Resources, verbs and status codes that mean something
+  - Cursor pagination for feeds that keep changing
+  - Idempotency keys for safe retries
+  - Gateways, auth tokens and versioning
+  - When to use REST, gRPC or GraphQL
+
+diagram:
+  nodes:
+    - { id: web, type: web_client, label: Web app, x: 0, y: 0.4 }
+    - { id: mobile, type: mobile_client, label: Mobile app, sub: flaky network, x: 0, y: 1.6 }
+    - { id: gw, type: api_gateway, label: API gateway, sub: auth · rate limits, x: 1, y: 1 }
+    - { id: auth, type: auth_service, label: Auth service, sub: issues tokens, x: 1, y: 2.3 }
+    - { id: posts, type: service, label: Posts service, x: 2, y: 1 }
+    - { id: db, type: sql_db, label: Posts DB, x: 2, y: 2.3 }
+    - { id: rank, type: service, label: Ranking service, sub: internal, x: 3, y: 1 }
+  edges:
+    - { id: web-posts, from: web, to: posts, label: HTTPS + JSON, manual: true }
+    - { id: mob-posts, from: mobile, to: posts, label: HTTPS + JSON, manual: true }
+    - { id: web-gw, from: web, to: gw }
+    - { id: mob-gw, from: mobile, to: gw }
+    - { id: gw-auth, from: gw, to: auth, label: verify token }
+    - { id: gw-posts, from: gw, to: posts }
+    - { id: posts-db, from: posts, to: db }
+    - { id: posts-rank, from: posts, to: rank, label: gRPC, manual: true }
+
+steps:
+  - title: Write the contract first
+    kind: setup
+    body: >-
+      A social app lets people publish posts and scroll a feed. Before drawing databases, agree on
+      **what clients can ask for** and what they get back. The API is the part other teams and old
+      app versions depend on, so it is the hardest thing to change later.
+    add: [web, mobile, posts, db, web-posts, mob-posts]
+    flows:
+      - { edge: web-posts, dots: 2 }
+      - { edge: mob-posts, dots: 2 }
+      - { edge: posts-db, dots: 1 }
+    changes:
+      - "+ Two clients, one posts service"
+      - "# Design the API before the boxes"
+
+  - title: Resources and verbs
+    kind: technique
+    body: >-
+      REST models **resources** as nouns in the path and uses HTTP **verbs** for actions:
+      `POST /v1/posts` creates, `GET /v1/posts/{id}` reads, `PATCH` updates, `DELETE` removes.
+      GET is safe and cacheable; PUT and DELETE are idempotent; POST is neither.
+    badges:
+      web-posts: "GET /v1/posts/{id} → 200"
+      mob-posts: "POST /v1/posts → 201"
+    flows:
+      - { edge: web-posts, dots: 2 }
+      - { edge: mob-posts, dots: 2 }
+    changes:
+      - "+ Nouns in paths, verbs from HTTP"
+      - "# GET safe · PUT/DELETE idempotent · POST neither"
+
+  - title: Errors that tell the client what to do
+    kind: technique
+    body: >-
+      A good status code tells the client whether to fix the request, sign in, or try later.
+      `400` bad input, `401` not signed in, `403` not allowed, `404` not found, `409` conflict,
+      `429` slow down (with `Retry-After`), `5xx` our fault. Return a small error body with a
+      machine-readable code too.
+    badges:
+      mob-posts: { text: "429 · Retry-After: 30", tone: warn }
+      web-posts: { text: "409 · title taken", tone: warn }
+    flows:
+      - { edge: mob-posts, dots: 1, back: true, tone: warn }
+      - { edge: web-posts, dots: 1, back: true, tone: warn }
+    changes:
+      - "# 4xx: the client should change something"
+      - "# 5xx: the server failed; maybe retry"
+
+  - title: "Case: a feed that moves under you"
+    kind: case
+    body: >-
+      With **offset** pagination (`?page=2`), new posts arriving at the top push everything down,
+      so page 2 repeats items from page 1. A **cursor** says "continue after this item":
+      `GET /v1/feed?cursor=…&limit=20` returns items plus `nextCursor`. It stays stable as new
+      posts arrive and is fast on big tables because it seeks by index.
+    badges:
+      web-posts: { text: "?cursor=p_812&limit=20", tone: good }
+    flows:
+      - { edge: web-posts, dots: 3 }
+      - { edge: posts-db, dots: 1 }
+    changes:
+      - "! Offset pages shift when data is inserted"
+      - "+ Cursor = opaque pointer to the last item seen"
+    tip: Use cursors for feeds and anything large or changing; offsets are fine for small, static lists.
+
+  - title: "Case: the retry that posted twice"
+    kind: case
+    body: >-
+      On a train, the mobile app sends `POST /v1/posts`. The server saves it, but the response is
+      lost in a tunnel, so the app retries, and now there are two identical posts. Fix: the client
+      sends an **`Idempotency-Key`** header with a unique id per action. The server remembers keys
+      for a while and returns the original result for a repeat.
+    status: { mobile: focus }
+    badges:
+      mob-posts: { text: "Idempotency-Key: c41e…", tone: good }
+      posts: "seen c41e → return first result"
+    flows:
+      - { edge: mob-posts, dots: 3, tone: warn }
+      - { edge: posts-db, dots: 1 }
+    changes:
+      - "! Lost response + retry = duplicate without protection"
+      - "+ Idempotency key stored with the result for 24 h"
+
+  - title: A gateway at the front door
+    kind: technique
+    body: >-
+      As services multiply, put an **API gateway** in front. It checks the caller's token, applies
+      rate limits, and routes each path to the right service, so every service does not reimplement
+      those rules. An **auth service** signs in users and issues short-lived **tokens** (often JWTs)
+      that the gateway can verify on every request.
+    remove: [web-posts, mob-posts]
+    add: [gw, auth]
+    status: {}
+    flows:
+      - { edge: web-gw, dots: 2 }
+      - { edge: mob-gw, dots: 2 }
+      - { edge: gw-auth, dots: 1 }
+      - { edge: gw-posts, dots: 3 }
+    changes:
+      - "+ API gateway: auth, rate limits, routing"
+      - "+ Auth service issues short-lived tokens"
+
+  - title: Change it without breaking old apps
+    kind: technique
+    body: >-
+      Mobile apps stay installed for years. Make changes **additive**: new optional fields and new
+      endpoints are safe, while renaming or removing a field breaks someone. When a breaking change
+      is unavoidable, publish a new version (`/v2/…` or a version header) and run both until old
+      clients fade out.
+    badges:
+      gw: "/v1 and /v2 side by side"
+      mobile: { text: app v3.2 from 2023, tone: warn }
+    flows:
+      - { edge: mob-gw, dots: 2 }
+      - { edge: gw-posts, dots: 2 }
+    changes:
+      - "+ Add fields, never rename or remove"
+      - "~ Breaking change → new version, old one kept"
+
+  - title: gRPC between services
+    kind: technique
+    body: >-
+      Inside the data centre, the posts service asks a ranking service to order the feed. **gRPC**
+      fits here: a typed contract in Protocol Buffers, generated clients, compact binary messages
+      over HTTP/2, and streaming. Browsers cannot call it directly without a proxy, which is why
+      it is mostly used service to service.
+    add: [rank, posts-rank]
+    status: { rank: focus }
+    flows:
+      - { edge: gw-posts, dots: 2 }
+      - { edge: posts-rank, dots: 3, speed: fast }
+      - { edge: posts-rank, dots: 1, back: true, tone: good }
+    badges:
+      rank: "RankFeed(user, candidates)"
+    changes:
+      - "+ Internal call over gRPC with a .proto contract"
+      - "# Fast and typed; not browser-friendly"
+
+  - title: "Case: the chatty home screen"
+    kind: case
+    body: >-
+      The mobile home screen needs profile, feed, notifications and suggestions: six separate calls.
+      On a phone with 300 ms round trips that is seconds of waiting. Give the screen **one
+      aggregated endpoint** (a backend-for-frontend), or use **GraphQL** so the client asks for
+      exactly the fields it needs in one request.
+    status: { mobile: hot }
+    badges:
+      mobile: { text: 6 calls × 300 ms, tone: bad }
+      gw: "GET /v1/home → 1 call"
+    flows:
+      - { edge: mob-gw, dots: 5, speed: slow, tone: warn }
+      - { edge: gw-posts, dots: 2 }
+    changes:
+      - "! Many small calls hurt on high-latency networks"
+      - "+ One endpoint per screen, or GraphQL"
+
+  - title: REST, gRPC or GraphQL?
+    kind: tradeoff
+    body: >-
+      **REST**: universal, easy to cache and debug, the default for public APIs. **gRPC**: fast,
+      typed, streaming, best between your own services. **GraphQL**: one flexible query per screen,
+      great for varied clients, but harder to cache and easier to write expensive queries with.
+      Mixing them is normal.
+    status: {}
+    flows:
+      - { edge: web-gw, dots: 2 }
+      - { edge: mob-gw, dots: 2 }
+      - { edge: gw-posts, dots: 2 }
+      - { edge: posts-rank, dots: 2 }
+    changes:
+      - "# Public: REST · Internal: gRPC · Many client shapes: GraphQL"
+
+  - title: Recap
+    kind: recap
+    body: >-
+      Design the contract first. Use clear resources, verbs and status codes, cursors for changing
+      lists, idempotency keys for retried writes, and a gateway for auth and limits. Evolve by
+      adding, not breaking, and pick gRPC for fast internal calls.
+    flows:
+      - { edge: web-gw, dots: 2 }
+      - { edge: mob-gw, dots: 2 }
+      - { edge: gw-auth, dots: 1 }
+      - { edge: gw-posts, dots: 2 }
+      - { edge: posts-rank, dots: 1 }
+      - { edge: posts-db, dots: 1 }
+    changes:
+      - "= Stable contract, safe retries, room to evolve"
+
+takeaways:
+  - "REST: **nouns** in paths, HTTP **verbs**, meaningful **status codes**."
+  - "**Cursor** pagination stays correct when new items arrive."
+  - "**Idempotency keys** make retried POSTs safe."
+  - A **gateway** centralises auth, rate limits and routing; tokens come from an **auth service**.
+  - Evolve **additively**; version for breaking changes. **gRPC** for internal calls.
+
+quiz:
+  - q: Users see the same post twice when scrolling a busy feed. What is the likely cause?
+    options:
+      - The cache is stale
+      - Offset pagination while new posts are inserted
+      - The gateway retries requests
+      - The database is sharded
+    answer: 1
+    why: New items at the top shift every offset, so the next page repeats items. Cursor pagination avoids this.
+  - q: Which request can a client safely retry without any extra protection?
+    options: ["POST /v1/payments", "PUT /v1/users/42/avatar", "POST /v1/posts", "POST /v1/orders"]
+    answer: 1
+    why: PUT replaces a resource with the same content each time, so repeating it is idempotent. POSTs need an idempotency key.
+  - q: A client is sending too many requests. Which response fits best?
+    options:
+      [
+        "400 Bad Request",
+        "403 Forbidden",
+        "429 Too Many Requests with Retry-After",
+        "500 Internal Server Error",
+      ]
+    answer: 2
+    why: 429 tells the client to slow down, and Retry-After says when to try again.
+  - q: Where does gRPC fit best?
+    options:
+      - A public API used by third-party developers
+      - Calls between your own backend services
+      - Serving images to browsers
+      - Webhooks to customers
+    answer: 1
+    why: gRPC is fast and strongly typed but needs generated clients and HTTP/2, which suits internal service-to-service calls.
+
+interview:
+  ask:
+    - Who calls this API? Our own apps, partners, or the public?
+    - Which operations are on the hot path, and how big are the responses?
+    - Do clients need real-time updates, or is request-response enough?
+    - How long must old client versions keep working?
+  say:
+    - "POST /v1/posts returns 201 with the new id, and takes an Idempotency-Key so mobile retries can't double-post."
+    - "GET /v1/feed?cursor=…&limit=20 returns items and nextCursor, so scrolling is stable while new posts arrive."
+    - "Public traffic is REST through a gateway that verifies JWTs and rate-limits; services talk to each other over gRPC."
+  followUps:
+    - q: How do you evolve the API without breaking old clients?
+      a: Only make additive changes in a version. Add optional fields and endpoints, never rename or remove. For breaking changes, add /v2 and keep /v1 running, and track usage so you know when it is safe to retire.
+    - q: How do you store idempotency keys?
+      a: Key the store by (user, idempotency key) and save the response with a TTL such as 24 hours. Insert the key atomically before doing the work so two concurrent retries cannot both run it.
+    - q: Why not use offset pagination everywhere?
+      a: Offsets drift when items are inserted or deleted, and a large OFFSET makes the database skip many rows. Cursors seek straight to a position using an index.
+  redFlags:
+    - Verbs in URLs such as /createPost, or everything returning 200 with an error message.
+    - No pagination on list endpoints.
+    - Retrying POSTs with no idempotency story.
+  numbers:
+    - Mobile round trips are often 100–300 ms; every extra call costs that.
+    - Typical page sizes are 20–50 items.

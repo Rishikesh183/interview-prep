@@ -1,0 +1,295 @@
+title: Search indexes
+hook: '"red running shoes" is not a WHERE clause. Build a separate index made for words.'
+minutes: 10
+learn:
+  - Why LIKE '%…%' cannot scale
+  - How an inverted index maps words to documents
+  - Text analysis and relevance scoring
+  - Keeping the index in sync with CDC instead of dual writes
+  - Sharding, reindexing and vector search
+
+diagram:
+  nodes:
+    - { id: users, type: web_client, label: Shoppers, x: 0, y: 1 }
+    - { id: api, type: service, label: Shop API, x: 1, y: 1 }
+    - { id: search, type: search_index, label: Search index, sub: inverted index, x: 2, y: 0 }
+    - { id: db, type: sql_db, label: Products DB, sub: source of truth, x: 2, y: 2 }
+    - { id: stream, type: event_stream, label: Change stream, sub: CDC, x: 3, y: 1 }
+    - { id: indexer, type: worker, label: Indexer, x: 3, y: 0 }
+    - { id: vec, type: vector_db, label: Vector index, sub: embeddings, x: 1, y: 2.2 }
+  edges:
+    - { id: u-api, from: users, to: api, label: "q=red running shoes" }
+    - { id: api-db, from: api, to: db }
+    - { id: api-search, from: api, to: search, label: query }
+    - { id: db-stream, from: db, to: stream, label: row changes, async: true }
+    - { id: stream-idx, from: stream, to: indexer, async: true }
+    - { id: idx-search, from: indexer, to: search, label: upsert docs }
+    - { id: api-vec, from: api, to: vec, label: similar to…, manual: true }
+
+steps:
+  - title: Search with the database you have
+    kind: setup
+    body: >-
+      A shop with 5 million products adds a search box. The first version asks the products
+      database: `WHERE name LIKE '%red running shoes%'`. It works on the test data with a hundred
+      products.
+    add: [users, api, db]
+    flows:
+      - { edge: u-api, dots: 2 }
+      - { edge: api-db, dots: 2 }
+    changes:
+      - "+ Search = LIKE query on the products table"
+
+  - title: LIKE does not scale, or understand
+    kind: problem
+    body: >-
+      A leading `%` means no B-tree index can help, so every search scans all 5M rows. And it is
+      not even good search: "running shoe" misses "Running Shoes", "sneakers" finds nothing, a typo
+      finds nothing, results are not ranked, and there are no counts by brand or size.
+    status: { db: hot }
+    badges:
+      db: { text: "full scan · 3 s per search", tone: bad }
+    flows:
+      - { edge: u-api, dots: 4 }
+      - { edge: api-db, dots: 4, speed: slow, tone: bad }
+    metrics:
+      - { label: search p99, value: 3 s, tone: bad }
+    changes:
+      - "! No index can serve LIKE '%…%'"
+      - "! No ranking, stemming, typos or facets"
+
+  - title: An inverted index
+    kind: technique
+    body: >-
+      A search engine such as Elasticsearch or OpenSearch builds an **inverted index**: for every
+      word, the list of documents containing it. A query looks up each word's list and intersects
+      them, which takes milliseconds no matter how many products there are.
+    add: [search]
+    status: {}
+    badges:
+      search: "red → 3, 9, 41 · shoe → 9, 41, 77"
+    flows:
+      - { edge: u-api, dots: 3 }
+      - { edge: api-search, dots: 3, tone: good }
+    metrics:
+      - { label: search p99, value: 40 ms, tone: good }
+    changes:
+      - "+ Search index: word → document ids"
+      - "= red ∩ running ∩ shoe → 9, 41"
+
+  - title: Text analysis
+    kind: technique
+    body: >-
+      Before indexing, text is **analysed**: split into tokens, lowercased, stemmed ("running" →
+      "run", "shoes" → "shoe"), and optionally expanded with synonyms ("sneaker" = "shoe"). Queries
+      go through the same steps, so "Running Shoe" and "running shoes" match the same documents.
+      Fuzzy matching tolerates small typos.
+    badges:
+      search: "Running Shoes → run · shoe"
+    flows:
+      - { edge: api-search, dots: 2, tone: good }
+    changes:
+      - "+ Tokenise · lowercase · stem · synonyms"
+      - "+ Fuzzy matching for typos"
+
+  - title: Ranking and facets
+    kind: technique
+    body: >-
+      Matching is not enough; results need an order. Relevance scores (BM25 is the classic) reward
+      rare words and matches in short fields such as the title. Add your own **boosts**: popular,
+      in stock, well rated. The same query also returns **facets**: counts by brand, size and price
+      range for the filter sidebar.
+    badges:
+      search: { text: "score · boosts · facets", tone: good }
+    flows:
+      - { edge: api-search, dots: 2, tone: good }
+      - { edge: u-api, dots: 2, back: true, tone: good }
+    changes:
+      - "+ Relevance score plus business boosts"
+      - "+ Facet counts in the same request"
+
+  - title: The index is a copy
+    kind: insight
+    body: >-
+      The products database stays the **source of truth**; the search index is a derived copy
+      shaped for searching. It is fine for it to lag a second or two behind. It is not fine to put
+      prices you charge or stock you promise **only** in the index: check those against the
+      database at checkout.
+    status: { db: focus }
+    flows:
+      - { edge: api-search, dots: 2, tone: good }
+      - { edge: api-db, dots: 1 }
+    changes:
+      - "# Database = truth · Index = fast, slightly behind"
+
+  - title: "Case: the dual-write trap"
+    kind: case
+    body: >-
+      The simple sync: the API writes the database, then writes the index. But if the second write
+      fails, times out, or two updates race, the index silently drifts from the truth: products
+      that never appear in search, or show an old price, with no error anywhere.
+    status: { search: hot }
+    badges:
+      search: { text: product 77 missing, tone: bad }
+    flows:
+      - { edge: api-db, dots: 2, tone: good }
+      - { edge: api-search, dots: 2, tone: bad }
+    changes:
+      - "! Two writes, no transaction across them"
+      - "! Failures leave the index out of sync"
+
+  - title: Sync with change data capture
+    kind: technique
+    body: >-
+      Instead, read the database's own change log. **Change data capture** streams every committed
+      insert, update and delete; an **indexer** consumes the stream and upserts documents. Nothing
+      committed is missed, failed updates are retried from the stream, and the API only writes the
+      database.
+    add: [stream, indexer]
+    status: {}
+    badges:
+      indexer: { text: lag ≈ 1 s, tone: warn }
+    flows:
+      - { edge: api-db, dots: 2 }
+      - { edge: db-stream, dots: 2 }
+      - { edge: stream-idx, dots: 2 }
+      - { edge: idx-search, dots: 2, tone: good }
+    changes:
+      - "+ CDC stream from the database log"
+      - "+ Indexer upserts documents"
+      - "= One write path; the index catches up"
+    tip: If the app must publish its own events, use a transactional outbox rather than a dual write.
+
+  - title: Shards and replicas
+    kind: technique
+    body: >-
+      A big index is split into **shards** across nodes, each with **replicas**. A query goes to one
+      copy of every shard, each returns its own top results, and a coordinator merges them into the
+      final top 20. Replicas add read capacity and survive a node failure.
+    badges:
+      search: { text: "6 shards × 2 replicas", tone: good }
+    flows:
+      - { edge: u-api, dots: 3 }
+      - { edge: api-search, dots: 3, tone: good }
+      - { edge: idx-search, dots: 1 }
+    changes:
+      - "+ Shards for size, replicas for reads and failover"
+      - "# Each shard returns its top k; results are merged"
+
+  - title: Reindex without downtime
+    kind: technique
+    body: >-
+      Changing how a field is analysed means rebuilding the index. Build `products_v2` alongside
+      the live one, backfill it from the database while the stream keeps both current, then move
+      the **alias** that the API queries from v1 to v2 in one step. Roll back by moving it back.
+    badges:
+      search: { text: "alias products → v2", tone: good }
+      indexer: writes v1 + v2
+    flows:
+      - { edge: stream-idx, dots: 2 }
+      - { edge: idx-search, dots: 3 }
+      - { edge: api-search, dots: 2, tone: good }
+    changes:
+      - "+ Build the new index in parallel"
+      - "~ Swap the alias atomically"
+
+  - title: '"Similar items": vector search'
+    kind: technique
+    body: >-
+      Keywords cannot tell that "trail sneakers" and "hiking shoes" mean nearly the same thing. A
+      model turns each product into an **embedding** (a list of numbers) where similar items sit
+      close together. A **vector index** finds the nearest neighbours approximately and fast (HNSW
+      graphs). Many shops combine both: keyword match, then rerank by similarity.
+    add: [vec, api-vec]
+    status: { vec: focus }
+    badges:
+      vec: "nearest 10 of 5M · ~10 ms"
+    flows:
+      - { edge: api-vec, dots: 2, tone: good }
+      - { edge: api-search, dots: 1 }
+    changes:
+      - "+ Embeddings and approximate nearest-neighbour search"
+      - "# Hybrid: keywords + vectors"
+
+  - title: Recap
+    kind: recap
+    body: >-
+      Full-text search needs an inverted index with analysis and ranking, not LIKE. Keep the
+      database as the source of truth and feed the index through CDC, shard and replicate it, and
+      reindex behind an alias. Add vectors when "similar" matters more than exact words.
+    status: {}
+    flows:
+      - { edge: u-api, dots: 3 }
+      - { edge: api-search, dots: 3, tone: good }
+      - { edge: api-db, dots: 1 }
+      - { edge: db-stream, dots: 1 }
+      - { edge: stream-idx, dots: 1 }
+      - { edge: idx-search, dots: 1 }
+    changes:
+      - "= Fast, ranked search that stays in sync"
+
+takeaways:
+  - "LIKE '%…%' **scans** and cannot rank; use a search engine."
+  - An **inverted index** maps each word to the documents containing it.
+  - "**Analysis** (tokens, stemming, synonyms) plus **relevance scoring** and boosts make results good."
+  - The database is the **source of truth**; feed the index with **CDC**, not dual writes.
+  - Shard and replicate the index, reindex behind an **alias**, and use **vectors** for similarity.
+
+quiz:
+  - q: Why is WHERE name LIKE '%shoe%' slow on a large table?
+    options:
+      - LIKE is not supported by indexes at all
+      - A leading wildcard means a B-tree index cannot be used, so every row is scanned
+      - Strings are slow
+      - The query is not cached
+    answer: 1
+    why: B-trees are sorted from the start of the value, so a leading wildcard gives nowhere to start searching.
+  - q: Your API updates Postgres and then Elasticsearch. Sometimes products are missing from search. What is the better design?
+    options:
+      - Retry the Elasticsearch write three times
+      - Feed the index from a change stream (CDC) of the database
+      - Write to Elasticsearch first
+      - Make Elasticsearch the source of truth
+    answer: 1
+    why: CDC is driven by what was actually committed, so no change is skipped and failures are retried from the stream.
+  - q: How do you change an index's analyser without downtime?
+    options:
+      - Edit the live index in place
+      - Build a new index, backfill it, then switch an alias
+      - Stop writes for an hour
+      - Delete and recreate the index
+    answer: 1
+    why: Building in parallel and swapping the alias makes the switch instant and easy to roll back.
+  - q: Which feature needs vector search rather than keyword search?
+    options:
+      - Exact SKU lookup
+      - Filtering by brand
+      - Showing items similar to the one being viewed
+      - Sorting by price
+    answer: 2
+    why: Similarity is about meaning, which embeddings capture; the others are exact matches or sorts.
+
+interview:
+  ask:
+    - What do users search by, and which filters and sorts do they need?
+    - How fresh must results be after a product changes?
+    - How many documents, and how many searches per second?
+    - Do we need typo tolerance, synonyms, or "similar items"?
+  say:
+    - "Products live in Postgres; search goes to Elasticsearch, fed by CDC, so search is eventually consistent but checkout is not."
+    - "The index is sharded six ways with a replica each; queries fan out and merge the top results."
+    - "Schema changes use a new index and an alias swap, so there's no downtime."
+  followUps:
+    - q: How does a new product get into the index, and how quickly?
+      a: It is committed to the database, CDC emits the change, and the indexer upserts the document. End-to-end lag is typically a second or two, plus the index's refresh interval.
+    - q: Can search be the primary store?
+      a: Not for transactional data. Search engines trade strict consistency and transactions for speed, so keep orders, prices and stock in the database and treat the index as a rebuildable copy.
+    - q: How do you handle a hot query like "iphone" at launch?
+      a: Cache popular query results for a short time, add replicas for read capacity, and keep expensive facets and deep pagination limited.
+  redFlags:
+    - Using LIKE '%…%' on a big table as the search design.
+    - Dual writes to the database and the index with no repair path.
+    - Making the search index the source of truth for money or stock.
+  numbers:
+    - Search latency targets are usually under 100–200 ms.
+    - CDC-fed indexes typically lag about 1–5 s.

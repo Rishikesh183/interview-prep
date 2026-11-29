@@ -1,0 +1,225 @@
+title: CAP and PACELC
+hook: When the network splits, a replicated system must choose between answering and being right.
+minutes: 8
+learn:
+  - What a network partition is
+  - The CP choice and the AP choice
+  - Why "CA" is not an option for distributed systems
+  - "PACELC: latency versus consistency when nothing is broken"
+  - Choosing per feature, and quorums per request
+
+diagram:
+  nodes:
+    - { id: u1, type: web_client, label: Mumbai buyers, x: 0, y: 0 }
+    - { id: u2, type: mobile_client, label: Singapore buyers, x: 0, y: 2 }
+    - { id: r1, type: nosql_kv, label: Mumbai, sub: replica, x: 1, y: 0 }
+    - { id: r2, type: nosql_kv, label: Singapore, sub: replica, x: 1, y: 2 }
+    - { id: r3, type: nosql_kv, label: Frankfurt, sub: replica, x: 2, y: 1 }
+  edges:
+    - { id: u1-r1, from: u1, to: r1 }
+    - { id: u2-r2, from: u2, to: r2 }
+    - { id: r1-r2, from: r1, to: r2, label: replication, async: true }
+    - { id: r1-r3, from: r1, to: r3, async: true }
+    - { id: r2-r3, from: r2, to: r3, async: true }
+
+steps:
+  - title: Three replicas, one dataset
+    kind: setup
+    body: >-
+      A ticketing service keeps its data on three replicas in three regions. Each region's users talk
+      to their nearest replica, and replicas copy changes to each other. Normally, everyone sees the
+      same data within a fraction of a second.
+    add: [u1, u2, r1, r2, r3]
+    badges:
+      r1: "seats left: 1"
+      r2: "seats left: 1"
+      r3: "seats left: 1"
+    flows:
+      - { edge: u1-r1, dots: 2 }
+      - { edge: u2-r2, dots: 2 }
+      - { edge: r1-r2, dots: 1 }
+      - { edge: r1-r3, dots: 1 }
+      - { edge: r2-r3, dots: 1 }
+    changes:
+      - "+ 3 replicas, nearest-replica reads and writes"
+
+  - title: The network splits
+    kind: problem
+    body: >-
+      An undersea cable fault cuts Singapore off from the other two. All three replicas are running,
+      and users can still reach their own, but Singapore cannot exchange updates with Mumbai or
+      Frankfurt. This is a **network partition**, and in a system spread over machines it is not a
+      question of if, but when.
+    status: { r2: hot }
+    badges:
+      r1-r2: { text: "✂ partition", tone: bad }
+      r2-r3: { text: "✂ partition", tone: bad }
+    flows:
+      - { edge: u1-r1, dots: 2 }
+      - { edge: u2-r2, dots: 2 }
+      - { edge: r1-r3, dots: 1 }
+    changes:
+      - "! Replicas alive but cannot talk"
+    tip: CAP is about this moment. During a partition you get consistency or availability, not both.
+
+  - title: "Choice 1: stay consistent (CP)"
+    kind: technique
+    body: >-
+      Singapore cannot confirm with a majority, so it **refuses writes** (and maybe strongly
+      consistent reads) until the link is back. Mumbai and Frankfurt still form a majority and keep
+      working. No one sees conflicting data, but Singapore's users get errors: consistent, not fully
+      available.
+    status: { r2: down }
+    badges:
+      r2: { text: "no majority → refuse writes", tone: bad }
+      r1: { text: "majority (2/3) ✓", tone: good }
+      r1-r2: { text: "✂", tone: bad }
+    flows:
+      - { edge: u1-r1, dots: 3, tone: good }
+      - { edge: r1-r3, dots: 2, tone: good }
+      - { edge: u2-r2, dots: 2, tone: bad }
+    changes:
+      - "~ Minority side rejects writes"
+      - "= No conflicting data"
+
+  - title: "Choice 2: stay available (AP)"
+    kind: technique
+    body: >-
+      Alternatively every replica keeps accepting writes and they **reconcile later**. Everyone gets an
+      answer, but answers can disagree. Here the last seat is sold in Mumbai **and** in Singapore. When
+      the partition heals, the replicas must merge, and two buyers hold one seat.
+    status: {}
+    badges:
+      r1: { text: "sold seat 14A to Asha", tone: warn }
+      r2: { text: "sold seat 14A to Ben", tone: bad }
+      r1-r2: { text: "✂", tone: bad }
+    flows:
+      - { edge: u1-r1, dots: 3 }
+      - { edge: u2-r2, dots: 3 }
+    changes:
+      - "~ Every side accepts writes"
+      - "! Conflicts appear when the partition heals"
+
+  - title: Choose per feature
+    kind: insight
+    body: >-
+      Neither choice is "better". **Seats, payments, stock and unique usernames** must not conflict:
+      choose CP and accept errors during a partition. **Likes, feeds, presence and view counts** can
+      be briefly wrong: choose AP and stay up. One product can use both, on different data.
+    badges:
+      r1: "seats: CP · likes: AP"
+    flows:
+      - { edge: u1-r1, dots: 2 }
+      - { edge: u2-r2, dots: 2 }
+    changes:
+      - "# Money, inventory, uniqueness → CP"
+      - "# Feeds, counters, presence → AP"
+    tip: Saying a distributed system is "CA" is a red flag; you cannot opt out of partitions.
+
+  - title: "PACELC: the everyday trade-off"
+    kind: technique
+    body: >-
+      Partitions are rare; latency is constant. PACELC adds: **Else** (no partition), choose between
+      **Latency** and **Consistency**. Waiting for a replica in another region to confirm each write
+      makes it consistent but adds a cross-region round trip, about 60–150 ms, to every write.
+    status: {}
+    badges:
+      r1: { text: "wait for Frankfurt: +110 ms", tone: warn }
+    flows:
+      - { edge: u1-r1, dots: 2 }
+      - { edge: r1-r3, dots: 2, speed: slow }
+      - { edge: r1-r2, dots: 1, speed: slow }
+    metrics:
+      - { label: local write, value: 5 ms, tone: good }
+      - { label: majority write, value: 115 ms, tone: warn }
+    changes:
+      - "# P → A or C;  E → L or C"
+
+  - title: Tune it per request with quorums
+    kind: technique
+    body: >-
+      Many stores let each request choose. With N replicas, a write waits for **W** of them and a read
+      asks **R**. **W + R > N** means reads overlap the latest write (consistent, slower).
+      W = R = 1 is fast and available but may read stale data. You can use quorum for checkout and
+      ONE for the product page.
+    badges:
+      r1: "checkout: W=2, R=2"
+      r2: "product page: R=1"
+    flows:
+      - { edge: u1-r1, dots: 2, tone: good }
+      - { edge: r1-r3, dots: 1 }
+      - { edge: u2-r2, dots: 3, speed: fast }
+    changes:
+      - "+ Per-request consistency level"
+      - "= W + R > N for consistent reads"
+
+  - title: Recap
+    kind: recap
+    body: >-
+      During a partition, a replicated system either refuses some requests to stay consistent (CP) or
+      answers everything and reconciles later (AP). Without partitions, it still trades latency for
+      consistency (PACELC). Decide per feature, and per request where the store allows.
+    flows:
+      - { edge: u1-r1, dots: 2 }
+      - { edge: u2-r2, dots: 2 }
+      - { edge: r1-r2, dots: 1 }
+      - { edge: r1-r3, dots: 1 }
+      - { edge: r2-r3, dots: 1 }
+    changes:
+      - "= CP for money and stock, AP for feeds"
+
+takeaways:
+  - "A **partition** splits replicas that are all still running; it will happen."
+  - "**CP**: refuse some requests to avoid conflicts. **AP**: answer everything, reconcile later."
+  - Distributed systems cannot choose **CA**.
+  - "**PACELC**: without partitions, you still trade **latency** for **consistency**."
+  - Choose **per feature**; quorums (**W + R > N**) let you choose per request.
+
+quiz:
+  - q: During a partition, a seat-booking service must never double-sell. What should the minority side do?
+    options:
+      - Keep selling and merge later
+      - Refuse bookings until it rejoins a majority
+      - Sell from a cache
+      - Ask the user to retry in another region
+    answer: 1
+    why: That is the CP choice. Correctness of exclusive resources matters more than staying available.
+  - q: Which feature is a good fit for AP?
+    options: [Bank transfers, Unique username sign-up, Like counts on posts, Concert seat booking]
+    answer: 2
+    why: A like count that is briefly off is harmless; staying available matters more.
+  - q: What does PACELC add beyond CAP?
+    options:
+      - A third type of partition
+      - That even without partitions, stronger consistency costs latency
+      - That availability is free
+      - That CA systems exist
+    answer: 1
+    why: The "Else" part covers normal operation, where waiting for more replicas costs time.
+  - q: N = 5 replicas. Which setting gives consistent reads?
+    options: ["W=2, R=2", "W=3, R=3", "W=1, R=3", "W=2, R=1"]
+    answer: 1
+    why: 3 + 3 = 6 > 5, so every read overlaps at least one replica with the latest write.
+
+interview:
+  ask:
+    - What is worse for this feature, an error or a wrong answer?
+    - Is the system multi-region?
+    - What write latency is acceptable?
+  say:
+    - "Inventory and payments are CP: during a partition the minority side rejects writes rather than oversell."
+    - "The feed and like counts are AP; they stay up and converge after."
+    - "Checkout uses quorum reads and writes; browsing reads from the nearest replica."
+  followUps:
+    - q: Is a single Postgres server CP or AP?
+      a: CAP is about replicated systems under partition. A single node has no partition between replicas; it is simply unavailable when it is down. With async replicas and failover, you choose behaviour through how failover and replica reads work.
+    - q: How do AP systems resolve conflicts?
+      a: Last-write-wins by timestamp (simple, can lose updates), version vectors that detect concurrent writes for the app to merge, or data types designed to merge automatically (CRDTs) such as counters and sets.
+    - q: Can you be CP and still have low latency?
+      a: Within one region, yes, since majority round trips are a few milliseconds. Across regions, consistent writes pay cross-region latency, so keep strongly consistent data close to its users or partition it by region.
+  redFlags:
+    - Calling a distributed design "CA".
+    - Choosing AP for money or inventory without a reconciliation plan.
+    - One consistency level for every feature.
+  numbers:
+    - Cross-region round trips are about 60–200 ms; within a region about 1 ms.

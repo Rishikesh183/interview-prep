@@ -1,0 +1,241 @@
+title: Sagas
+hook: No transaction spans three services. Do it step by step, and know how to undo each step.
+minutes: 10
+learn:
+  - Why one transaction cannot cover several services
+  - Why two-phase commit is rarely the answer
+  - Sagas as local steps plus compensations
+  - Orchestration versus choreography
+  - Deadlines, irreversible steps and reconciliation
+
+diagram:
+  nodes:
+    - { id: client, type: web_client, label: Buyer, sub: 2 concert tickets, x: 0, y: 1 }
+    - { id: orch, type: service, label: Orchestrator, sub: checkout saga, x: 1, y: 1 }
+    - { id: state, type: sql_db, label: Saga state, sub: step · deadline, x: 1, y: 2.3 }
+    - { id: seats, type: service, label: Seat service, sub: own DB, x: 2, y: 0 }
+    - { id: pay, type: service, label: Payment service, sub: own DB, x: 2, y: 1 }
+    - { id: book, type: service, label: Booking service, sub: own DB, x: 2, y: 2 }
+  edges:
+    - { id: c-o, from: client, to: orch, label: checkout }
+    - { id: o-state, from: orch, to: state }
+    - { id: o-seats, from: orch, to: seats, label: 1. hold seats }
+    - { id: o-pay, from: orch, to: pay, label: 2. authorise }
+    - { id: o-book, from: orch, to: book, label: 3. confirm }
+    - { id: seats-pay, from: seats, to: pay, label: SeatsHeld, async: true, manual: true }
+    - { id: pay-book, from: pay, to: book, label: PaymentAuthorised, async: true, manual: true }
+
+steps:
+  - title: One checkout, three databases
+    kind: setup
+    body: >-
+      Buying tickets touches three services, each with its own database: hold the seats, take payment,
+      confirm the booking. In a single database you would wrap it in one transaction. Across services
+      there is no such transaction.
+    add: [client, orch, seats, pay, book]
+    flows:
+      - { edge: c-o, dots: 1 }
+      - { edge: o-seats, dots: 1 }
+      - { edge: o-pay, dots: 1 }
+      - { edge: o-book, dots: 1 }
+    changes:
+      - "+ Three services, three databases"
+      - "! No cross-service transaction"
+
+  - title: Why not two-phase commit?
+    kind: problem
+    body: >-
+      **Two-phase commit** asks every participant to "prepare", then tells all to "commit". It gives
+      atomicity, but participants hold locks while waiting, a coordinator failure can leave them stuck,
+      every step runs at the speed of the slowest service, and external systems such as card processors
+      do not take part in it.
+    status: { orch: hot }
+    badges:
+      orch: { text: "prepare… waiting on all 3", tone: warn }
+    flows:
+      - { edge: o-seats, dots: 1, speed: slow, tone: warn }
+      - { edge: o-pay, dots: 1, speed: slow, tone: warn }
+      - { edge: o-book, dots: 1, speed: slow, tone: warn }
+    changes:
+      - "! Blocking, locks held, external systems can't join"
+
+  - title: A saga of local steps
+    kind: technique
+    body: >-
+      A **saga** is a sequence of local transactions, each committed on its own: **hold seats →
+      authorise payment → confirm booking**. Each step has a **compensation** that semantically undoes
+      it: release the seats, void the authorisation. If a later step fails, run the compensations for
+      the steps already done, in reverse.
+    status: {}
+    badges:
+      seats: "do: hold · undo: release"
+      pay: "do: authorise · undo: void"
+      book: "do: confirm"
+    flows:
+      - { edge: o-seats, dots: 1, tone: good }
+      - { edge: o-pay, dots: 1, tone: good }
+      - { edge: o-book, dots: 1, tone: good }
+    changes:
+      - "+ Each step commits locally"
+      - "+ Each step has a compensation"
+
+  - title: An orchestrator drives it
+    kind: technique
+    body: >-
+      With **orchestration**, one service runs the saga as a state machine. It **persists** the saga's
+      state (current step, version, deadline) before each move, so after a crash it resumes where it was.
+      Every step request carries a stable step id, so retries are idempotent.
+    add: [state]
+    status: { orch: focus }
+    badges:
+      state: { text: "saga s_17 · step 2 · v5", tone: good }
+    flows:
+      - { edge: o-state, dots: 2 }
+      - { edge: o-pay, dots: 1 }
+    changes:
+      - "+ Saga state persisted before each step"
+      - "+ Idempotent step ids for retries"
+
+  - title: "Case: the card is declined"
+    kind: case
+    body: >-
+      Seats are held; payment is declined. The orchestrator records the failure and runs the
+      compensation for step 1: **release the seats**. The buyer sees "payment failed", and the seats are
+      back on sale. No step is left half done.
+    status: { pay: hot }
+    badges:
+      pay: { text: declined, tone: bad }
+      seats: { text: "compensate: release", tone: warn }
+    flows:
+      - { edge: o-pay, dots: 1, back: true, tone: bad }
+      - { edge: o-seats, dots: 1, tone: warn }
+    changes:
+      - "! Step 2 failed"
+      - "~ Compensate step 1: release seats"
+
+  - title: "Case: the hold expires first"
+    kind: case
+    body: >-
+      Payment is slow and the 10 minute seat hold runs out; the seats go to someone else. When payment
+      finally succeeds, confirmation must **check the hold is still valid** and reject if not, then void
+      the authorisation (or refund, idempotently, if money was already captured). Every step needs a
+      **deadline** and a conditional check.
+    status: { seats: hot }
+    badges:
+      seats: { text: hold expired 10:00, tone: bad }
+      book: { text: "confirm rejected", tone: warn }
+      pay: { text: "compensate: void", tone: warn }
+    flows:
+      - { edge: o-book, dots: 1, tone: bad }
+      - { edge: o-pay, dots: 1, tone: warn }
+    changes:
+      - "! Late success after a timeout"
+      - "+ Conditional confirm; void or refund"
+
+  - title: Orchestration or choreography?
+    kind: tradeoff
+    body: >-
+      In **choreography** there is no central coordinator: each service reacts to the previous one's
+      event (SeatsHeld → payment, PaymentAuthorised → booking). It is loosely coupled but the flow is
+      spread across services, harder to follow and to detect when it stalls. **Orchestration** puts the
+      flow in one place and is easier to monitor. Many teams orchestrate anything with more than two steps.
+    add: [seats-pay, pay-book]
+    status: {}
+    flows:
+      - { edge: seats-pay, dots: 2 }
+      - { edge: pay-book, dots: 2 }
+    changes:
+      - "# Choreography: events, no centre, flow is implicit"
+      - "# Orchestration: one state machine, easy to observe"
+
+  - title: What sagas cannot do
+    kind: tradeoff
+    body: >-
+      Sagas give no isolation: others can see intermediate states (seats "held"). Some actions cannot be
+      undone: you cannot unsend an email. Put **reversible** steps (holds, authorisations) first and
+      **irreversible** ones (capture, emails) last, and run a **reconciliation** job for sagas stuck past
+      their deadline, escalating to a person when needed.
+    remove: [seats-pay, pay-book]
+    badges:
+      book: "irreversible steps last"
+      state: { text: "stuck > 30 min → alert", tone: warn }
+    flows:
+      - { edge: o-state, dots: 1 }
+    changes:
+      - "! No isolation; some actions can't be undone"
+      - "+ Reversible first, reconcile stuck sagas"
+
+  - title: Recap
+    kind: recap
+    body: >-
+      Across services, replace one big transaction with a saga: local steps, each with a compensation,
+      driven by a persisted state machine (or by events). Add deadlines and conditional checks, order
+      reversible steps first, and reconcile anything stuck.
+    flows:
+      - { edge: c-o, dots: 1 }
+      - { edge: o-state, dots: 1 }
+      - { edge: o-seats, dots: 1, tone: good }
+      - { edge: o-pay, dots: 1, tone: good }
+      - { edge: o-book, dots: 1, tone: good }
+    changes:
+      - "= All steps done, or all undone"
+
+takeaways:
+  - Services with their own databases have **no shared transaction**.
+  - "**Two-phase commit** blocks and excludes external systems; rarely used across services."
+  - "A **saga**: local steps, each with a **compensation**, undone in reverse on failure."
+  - "**Orchestrate** with persisted state, idempotent steps, and **deadlines**."
+  - No isolation; put **reversible** steps first and **reconcile** stuck sagas.
+
+quiz:
+  - q: Payment fails after seats were held. What does the saga do?
+    options:
+      - Roll back the database transaction
+      - Run the compensation for the hold (release the seats)
+      - Retry payment forever
+      - Nothing; seats expire eventually
+    answer: 1
+    why: Each completed step is undone by its compensation when a later step fails.
+  - q: Why is two-phase commit rarely used between microservices?
+    options:
+      - It is not atomic
+      - It blocks while holding locks and external services cannot participate
+      - It is too new
+      - It needs a message queue
+    answer: 1
+    why: Participants wait for the coordinator, and third-party APIs do not support prepare/commit.
+  - q: Where should "send confirmation email" go in a saga?
+    options: [First, Last, Anywhere, In parallel with payment]
+    answer: 1
+    why: It cannot be undone, so it should happen only after every step that might fail.
+  - q: What makes an orchestrator able to resume after it crashes?
+    options:
+      - Keeping state in memory
+      - Persisting saga state before each step and using idempotent step ids
+      - Restarting from the beginning
+      - Using choreography
+    answer: 1
+    why: The saved state says where it was; idempotent steps make re-sending the last one safe.
+
+interview:
+  ask:
+    - Which services and databases does this flow touch?
+    - Which steps are reversible, and which are not?
+    - How long may each step take, and what are the holds' lifetimes?
+  say:
+    - "Checkout is an orchestrated saga: hold seats, authorise payment, confirm booking, then capture and email."
+    - "Each step has a compensation and a deadline; the saga's state is persisted so it resumes after a crash."
+    - "Confirmation checks the hold is still valid; if not, we void the authorisation."
+  followUps:
+    - q: What if a compensation fails?
+      a: Retry it with backoff (compensations must be idempotent), and if it still fails past a deadline, flag the saga for manual handling and alert. Reconciliation jobs compare states across services.
+    - q: How do you stop users seeing intermediate states?
+      a: Model them explicitly (seat "held", order "pending payment") and design the UI around them. Sagas don't provide isolation, so the product has to show these states honestly.
+    - q: How do saga steps get triggered reliably?
+      a: Each step commits its local change and an outbox record in one transaction; the outbox relay publishes the next command or event, so state changes and messages never diverge.
+  redFlags:
+    - Assuming a distributed transaction across services and third parties.
+    - No compensation for steps that hold resources.
+    - Sending irreversible effects before uncertain steps.
+  numbers:
+    - Typical seat or stock holds last 5–15 minutes.

@@ -1,0 +1,242 @@
+title: Back-of-envelope estimation
+hook: Five minutes of rough maths tells you which boxes your design actually needs.
+minutes: 9
+learn:
+  - Turn monthly or daily numbers into requests per second
+  - Size for the peak, not the average
+  - Estimate servers, storage, cache and bandwidth
+  - Let the numbers drive design decisions
+  - Round boldly and say your assumptions out loud
+
+diagram:
+  nodes:
+    - { id: users, type: web_client, label: Users, sub: create + click links, x: 0, y: 1 }
+    - { id: app, type: service, label: Link service, x: 1, y: 1 }
+    - { id: cache, type: cache, label: Cache, x: 2, y: 0 }
+    - { id: db, type: sql_db, label: Links DB, x: 2, y: 1 }
+    - { id: note, type: note, label: Your napkin, sub: assumptions, x: 1, y: 2.2 }
+  edges:
+    - { id: u-app, from: users, to: app }
+    - { id: app-db, from: app, to: db }
+    - { id: app-cache, from: app, to: cache }
+
+steps:
+  - title: Start from the product numbers
+    kind: setup
+    body: >-
+      You are designing a URL shortener. The interviewer gives you: **100M new links a month**,
+      people click links **100× more** often than they create them, and links are kept for
+      **5 years**. Before picking any technology, find out how big this really is.
+    add: [users, app, db, note]
+    badges:
+      note: "100M links/month · 100:1 · 5 years"
+    flows:
+      - { edge: u-app, dots: 2 }
+      - { edge: app-db, dots: 1 }
+    changes:
+      - "# Write down assumptions before maths"
+    tip: You want the order of magnitude, not three decimal places.
+
+  - title: Per month to per second
+    kind: technique
+    body: >-
+      A day has 86,400 seconds; round it to **100,000**. A month is about 30 days, so 100M a
+      month is about 3.3M a day, which is about **40 writes per second**. Handy shortcut:
+      1M per day ≈ 12 per second.
+    badges:
+      app: { text: 40 writes/s, tone: good }
+      note: "100M ÷ 30 ÷ 100k ≈ 40"
+    flows:
+      - { edge: u-app, dots: 1 }
+      - { edge: app-db, dots: 1 }
+    changes:
+      - "~ 100M / month ≈ 3.3M / day ≈ 40 / s"
+      - "# 1M per day ≈ 12 per second"
+
+  - title: Reads dwarf writes
+    kind: technique
+    body: >-
+      Clicks are 100× creations, so reads are about **4,000 per second**. This is a read-heavy
+      system: almost all the work is looking up a short code and redirecting. That one fact will
+      shape most of the design.
+    badges:
+      app: { text: "4,000 reads/s", tone: warn }
+      note: "40 × 100 = 4,000"
+    flows:
+      - { edge: u-app, dots: 4, speed: fast }
+      - { edge: app-db, dots: 4, speed: fast }
+    changes:
+      - "~ Reads ≈ 4,000 / s"
+      - "= Read-heavy: optimise the lookup path"
+
+  - title: Size for the peak
+    kind: technique
+    body: >-
+      Traffic is not flat. Evenings, launches and viral links push it to **2–3× the average**.
+      Size for the peak: about **12,000 reads/s** and 120 writes/s. A system sized for its average
+      falls over exactly when most people are using it.
+    status: { app: hot }
+    badges:
+      app: { text: "peak 12k reads/s", tone: bad }
+      note: "average × 3"
+    flows:
+      - { edge: u-app, dots: 5, speed: fast, tone: warn }
+      - { edge: app-db, dots: 5, speed: fast, tone: warn }
+    metrics:
+      - { label: average, value: 4k/s }
+      - { label: peak, value: 12k/s, tone: warn }
+    changes:
+      - "~ Peak = 3 × average"
+
+  - title: How many servers?
+    kind: technique
+    body: >-
+      Use a **measured** number when you can. Say a load test shows one link server handles about
+      2,000 redirects per second. 12,000 ÷ 2,000 = 6 servers at peak, plus headroom for spikes and
+      for losing a server: call it **8–10**.
+    status: {}
+    badges:
+      app: { text: "×8 servers", tone: good }
+      note: "12k ÷ 2k = 6, +headroom"
+    flows:
+      - { edge: u-app, dots: 4 }
+      - { edge: app-db, dots: 3 }
+    changes:
+      - "+ 8–10 app servers (about 70% busy at peak)"
+
+  - title: How much storage?
+    kind: technique
+    body: >-
+      One link is a short code, a long URL and some metadata: call it **500 bytes**. Over 5 years:
+      100M × 60 months = **6 billion links** × 500 B = **3 TB**. Stored three times for safety,
+      about **9 TB**. Storage only ever grows, so this number matters more than it looks.
+    badges:
+      db: { text: "≈ 3 TB (9 TB with copies)", tone: warn }
+      note: "6B × 500 B = 3 TB"
+    flows:
+      - { edge: app-db, dots: 2 }
+    changes:
+      - "~ 6B links × 500 B ≈ 3 TB"
+      - "! × 3 replication ≈ 9 TB"
+    tip: Do not forget replication and indexes; they often double or triple raw size.
+
+  - title: How big a cache?
+    kind: technique
+    body: >-
+      Popularity is skewed, so cache the hottest links. Daily reads ≈ 4,000 × 100,000 = **400M**.
+      Caching 20% of that daily volume: 80M × 500 B ≈ **40 GB**. That fits in memory on one large
+      cache node or a small cluster, and it will catch most clicks.
+    add: [cache]
+    badges:
+      cache: { text: "≈ 40 GB", tone: good }
+      note: "400M × 20% × 500 B"
+    flows:
+      - { edge: u-app, dots: 4 }
+      - { edge: app-cache, dots: 4, tone: good }
+      - { edge: app-db, dots: 1 }
+    changes:
+      - "+ Cache ≈ 40 GB (80/20 rule)"
+
+  - title: How much bandwidth?
+    kind: insight
+    body: >-
+      Outgoing: 12,000 redirects/s × ~500 B ≈ **6 MB/s**. That is tiny. The shortener is limited by
+      **requests per second**, not bytes. Compare a video app, where each view is megabytes and
+      bandwidth is the whole problem. Estimating both tells you which one you are designing for.
+    badges:
+      app: "egress ≈ 6 MB/s"
+      note: "12k × 500 B"
+    flows:
+      - { edge: u-app, dots: 4, back: true, tone: good }
+    changes:
+      - "= Request-bound, not bandwidth-bound"
+      - "# Video: the opposite"
+
+  - title: Let the numbers decide
+    kind: insight
+    body: >-
+      Now read your napkin back. 120 writes/s at peak fits on **one primary**, so no sharding for
+      writes. 12k reads/s and a skewed hot set means a **cache is essential**. 9 TB over five
+      years means you should plan to **partition by short code** eventually. Each number earned a
+      design decision.
+    badges:
+      db: one primary is fine
+      cache: { text: essential, tone: good }
+      note: "every number → a decision"
+    flows:
+      - { edge: u-app, dots: 3 }
+      - { edge: app-cache, dots: 3, tone: good }
+      - { edge: app-db, dots: 1 }
+    changes:
+      - "= Writes: one primary"
+      - "= Reads: cache first"
+      - "= Storage: partition later by code"
+
+  - title: Recap
+    kind: recap
+    body: >-
+      Turn product numbers into per-second rates, multiply for the peak, then estimate servers,
+      storage, cache and bandwidth. Round boldly, say assumptions aloud, and tie every number to
+      a decision.
+    flows:
+      - { edge: u-app, dots: 3 }
+      - { edge: app-cache, dots: 3, tone: good }
+      - { edge: app-db, dots: 1 }
+    changes:
+      - "= 40 writes/s · 4k reads/s · 12k peak"
+      - "= ~9 TB over 5 years · ~40 GB cache"
+
+takeaways:
+  - "**Per second** = per day ÷ 100,000 (1M/day ≈ 12/s)."
+  - Size for the **peak** (2–3× average), plus headroom for failures.
+  - "**Storage** = items × size × retention × replication."
+  - "**Cache** ≈ 20% of daily reads × item size."
+  - Every number should **drive a decision**; say which one.
+
+quiz:
+  - q: 50M events a day is roughly how many per second?
+    options: [About 50/s, About 600/s, "About 6,000/s", "About 50,000/s"]
+    answer: 1
+    why: 50M ÷ ~86,400 ≈ 580, or with the shortcut, 50 × 12 = 600.
+  - q: Average load is 3,000 req/s and a server handles 1,000 req/s. How many servers do you plan?
+    options: ["3", "4", "9 to 12", "30"]
+    answer: 2
+    why: Peak is about 3× average (9,000 req/s), so 9 servers, plus headroom for spikes and a failed server.
+  - q: 10M photos a day at 2 MB each, kept for a year. About how much raw storage?
+    options: [About 7 GB, About 7 TB, About 7 PB, About 70 PB]
+    answer: 2
+    why: 10M × 2 MB = 20 TB a day; × 365 ≈ 7.3 PB, before replication.
+  - q: Your estimate shows 100 writes/s at peak. What does that tell you?
+    options:
+      - You must shard the database
+      - One primary database can handle the writes
+      - You need a message queue for writes
+      - You need a CDN
+    answer: 1
+    why: A single well-run primary handles thousands of writes per second, so writes are not the scaling problem here.
+
+interview:
+  ask:
+    - How many daily active users, and how many actions does each take?
+    - What is the read to write ratio?
+    - How big is each item, and how long do we keep it?
+    - How spiky is traffic?
+  say:
+    - "Let me estimate quickly: 100M links a month is about 40 writes a second, and at 100:1 that's 4,000 reads a second, about 12,000 at peak."
+    - "Six billion links at 500 bytes is 3 TB, 9 TB with replication, so storage grows but stays manageable."
+    - "Writes fit on one primary; the cache is what makes reads cheap."
+  followUps:
+    - q: Which number drove your biggest design decision?
+      a: Name it explicitly. For example, 12k reads/s with a skewed hot set is why the cache exists, and 120 writes/s is why we do not shard yet.
+    - q: How does replication change your storage estimate?
+      a: Multiply by the replica count (usually 3), and add 20–50% for indexes and metadata. Backups are extra on top.
+    - q: What if your read to write ratio assumption is wrong by 10×?
+      a: Recompute the read rate and check which decision changes. A 10× error usually changes cache size and server count, not the overall shape, which is why rough maths is enough.
+  redFlags:
+    - Skipping estimation and jumping straight to sharding or Kafka.
+    - Sizing for the average instead of the peak.
+    - Forgetting replication, indexes or retention in storage.
+  numbers:
+    - "1 day ≈ 100,000 s; 1M per day ≈ 12 per second."
+    - Memory read ~100 ns, SSD read ~100 µs, same-region round trip ~0.5 ms, cross-continent ~100 ms.
+    - "1 KB × 1B items = 1 TB."

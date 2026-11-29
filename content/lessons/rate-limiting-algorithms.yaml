@@ -1,0 +1,218 @@
+title: Rate limiting
+hook: Decide how much each client may ask for, and say no politely before they flatten you.
+minutes: 9
+learn:
+  - Why APIs need per-client limits
+  - Fixed window, sliding log, sliding counter and token bucket
+  - Why local counters multiply the limit
+  - Atomic shared counters in Redis
+  - 429 responses, and failing open or closed
+
+diagram:
+  nodes:
+    - { id: clients, type: web_client, label: API clients, x: 0, y: 1 }
+    - { id: rl, type: rate_limiter, label: Rate limiter, sub: at the gateway, x: 1, y: 1 }
+    - { id: api1, type: service, label: API server 1, x: 2, y: 0.4 }
+    - { id: api2, type: service, label: API server 2, x: 2, y: 1.6 }
+    - { id: redis, type: cache, label: Redis counters, sub: shared · atomic, x: 1, y: 2.4 }
+  edges:
+    - { id: c-rl, from: clients, to: rl }
+    - { id: rl-api1, from: rl, to: api1 }
+    - { id: rl-api2, from: rl, to: api2 }
+    - { id: rl-redis, from: rl, to: redis, label: INCR + TTL, manual: true }
+
+steps:
+  - title: One client can hurt everyone
+    kind: setup
+    body: >-
+      A public API serves many customers. One customer's script has a bug and sends 5,000 requests a
+      second. Without limits, every other customer slows down with them. A **rate limiter** caps each
+      client, say **100 requests per minute per API key**, and rejects the excess.
+    add: [clients, rl, api1, api2]
+    status: { api1: hot, api2: hot }
+    badges:
+      clients: { text: "key k_9: 5,000 req/s", tone: bad }
+    flows:
+      - { edge: c-rl, dots: 5, speed: fast, tone: bad }
+      - { edge: rl-api1, dots: 4, speed: fast, tone: bad }
+      - { edge: rl-api2, dots: 4, speed: fast, tone: bad }
+    changes:
+      - "+ Limit: 100 requests / minute / key"
+
+  - title: Fixed window
+    kind: technique
+    body: >-
+      The simplest scheme: one counter per key per clock minute (`k_9:12:04`). Increment on each request;
+      reject when it passes 100; a new minute starts at zero. Cheap and easy, but a client can send 100 at
+      12:04:59 and 100 more at 12:05:00: **200 in two seconds** at the window edge.
+    status: {}
+    badges:
+      rl: { text: "k_9:12:04 → 87", tone: good }
+    flows:
+      - { edge: c-rl, dots: 3 }
+      - { edge: rl-api1, dots: 2 }
+    changes:
+      - "+ Counter per key per minute"
+      - "! Bursts up to 2× at window edges"
+
+  - title: Sliding windows
+    kind: technique
+    body: >-
+      A **sliding log** stores each request's timestamp and counts those in the last 60 seconds: exact, but
+      memory grows with traffic. A **sliding window counter** keeps just this minute's and last minute's
+      counts and weights them by overlap (45 s into the minute: 25% of last + this). Nearly exact, two
+      numbers per key.
+    badges:
+      rl: { text: "0.25 × 80 + 60 = 80", tone: good }
+    flows:
+      - { edge: c-rl, dots: 3 }
+      - { edge: rl-api1, dots: 2 }
+    changes:
+      - "# Log: exact, heavy"
+      - "+ Sliding counter: two counters, smooth"
+
+  - title: Token bucket
+    kind: technique
+    body: >-
+      Each key has a bucket holding up to 20 tokens, refilled at about 1.7 per second (100 a minute). Each
+      request spends one; an empty bucket means reject. It allows short **bursts** up to the bucket size
+      while enforcing the average rate, which matches how real clients behave. Store just the token count
+      and last refill time.
+    badges:
+      rl: { text: "bucket 20 · refill 1.7/s", tone: good }
+    flows:
+      - { edge: c-rl, dots: 4, speed: fast }
+      - { edge: rl-api1, dots: 2 }
+      - { edge: rl-api2, dots: 2 }
+    changes:
+      - "+ Bursts allowed, average enforced"
+
+  - title: "Case: every server counts alone"
+    kind: case
+    body: >-
+      The limiter runs on each of 3 gateway nodes, each with its own in-memory counters. A client spread
+      across them gets 100 per node: **300 per minute**, and more as you scale out. Limits must be counted
+      in a **shared store**.
+    status: { rl: hot }
+    badges:
+      rl: { text: "3 nodes × 100 = 300", tone: bad }
+    flows:
+      - { edge: c-rl, dots: 5, tone: warn }
+      - { edge: rl-api1, dots: 3, tone: warn }
+      - { edge: rl-api2, dots: 3, tone: warn }
+    changes:
+      - "! Local counters multiply the limit"
+
+  - title: Shared, atomic counters
+    kind: technique
+    body: >-
+      Keep counters in **Redis** so all nodes see the same numbers, and update them **atomically**:
+      `INCR` with an expiry for windows, or a short Lua script that refills and spends tokens in one step.
+      A read-then-write from the app would let concurrent requests slip through.
+    add: [redis, rl-redis]
+    status: {}
+    badges:
+      redis: { text: "INCR k_9:12:04 → 101", tone: good }
+    flows:
+      - { edge: c-rl, dots: 3 }
+      - { edge: rl-redis, dots: 3, speed: fast }
+      - { edge: rl-api1, dots: 1 }
+    changes:
+      - "+ Shared counters in Redis"
+      - "+ Atomic INCR / Lua script"
+
+  - title: Say no politely
+    kind: technique
+    body: >-
+      Reject with **429 Too Many Requests** and a **Retry-After** header, plus headers showing the limit
+      and how much remains, so well-behaved clients slow down instead of retrying blindly. Check the limit
+      as early as possible, at the gateway, so rejected requests cost almost nothing.
+    badges:
+      clients: { text: "429 · Retry-After: 18", tone: warn }
+    flows:
+      - { edge: c-rl, dots: 3, tone: warn }
+      - { edge: c-rl, dots: 2, back: true, tone: warn }
+      - { edge: rl-redis, dots: 2 }
+    changes:
+      - "+ 429 with Retry-After and remaining-quota headers"
+
+  - title: When the counter store fails
+    kind: tradeoff
+    body: >-
+      If Redis is unreachable, either **fail open** (let traffic through and stay available, the usual
+      choice for normal APIs) or **fail closed** (reject, for expensive or abuse-prone actions such as
+      login attempts or SMS sending). Each request also pays a Redis round trip; some systems keep a small
+      local allowance and sync periodically. Network-level limits and a WAF stop floods before the app.
+    status: { redis: down }
+    badges:
+      rl: { text: "Redis down → fail open", tone: warn }
+    flows:
+      - { edge: c-rl, dots: 3 }
+      - { edge: rl-api1, dots: 2 }
+      - { edge: rl-api2, dots: 2 }
+    changes:
+      - "# Fail open: available; fail closed: safe"
+
+  - title: Recap
+    kind: recap
+    body: >-
+      Limit per client with a sliding window counter or token bucket, count in a shared store with atomic
+      updates, reject early with 429 and Retry-After, and decide whether to fail open or closed for each
+      endpoint.
+    status: {}
+    flows:
+      - { edge: c-rl, dots: 3 }
+      - { edge: rl-redis, dots: 2 }
+      - { edge: rl-api1, dots: 1 }
+      - { edge: rl-api2, dots: 1 }
+    changes:
+      - "= Fair share for every client"
+
+takeaways:
+  - "**Fixed window** is simple but allows 2× bursts at the edges."
+  - "**Sliding window counter** is a cheap, smooth compromise; **token bucket** allows controlled bursts."
+  - Per-node counters multiply limits; use a **shared store** with **atomic** updates.
+  - Reject early with **429 + Retry-After**.
+  - Choose **fail open** or **fail closed** per endpoint.
+
+quiz:
+  - q: With a fixed 100-per-minute window, what is the worst burst a client can send?
+    options:
+      ["100 in a minute", "About 200 within a couple of seconds", "50 per second", "Unlimited"]
+    answer: 1
+    why: 100 at the end of one window plus 100 at the start of the next.
+  - q: Which algorithm naturally allows short bursts while keeping a steady average rate?
+    options: [Fixed window, Sliding window log, Token bucket, No limiter]
+    answer: 2
+    why: Tokens accumulate up to the bucket size, allowing a burst, and refill at the average rate.
+  - q: Five gateway nodes each enforce 100/min with local counters. What is the real limit?
+    options: ["100", "Up to 500", "20", "Unlimited"]
+    answer: 1
+    why: Each node counts separately, so a client spread across them gets up to five times the limit.
+  - q: The rate-limit store is down. What should a login endpoint do?
+    options: [Fail open, Fail closed, Ignore it, Retry forever]
+    answer: 1
+    why: Unlimited login attempts enable password guessing, so safety beats availability here.
+
+interview:
+  ask:
+    - Limit per user, per API key, per IP, or per tenant?
+    - Which endpoints are expensive or sensitive?
+    - What should happen if the limiter itself fails?
+  say:
+    - "The gateway enforces a token bucket per API key, 100 per minute with bursts of 20, stored in Redis and updated by a Lua script."
+    - "Excess requests get 429 with Retry-After and rate-limit headers."
+    - "Normal endpoints fail open if Redis is down; login and SMS fail closed."
+  followUps:
+    - q: How do you rate-limit across regions?
+      a: Usually per region with a share of the global limit, accepting a little slack, because a single global counter would add cross-region latency to every request.
+    - q: How do you avoid adding latency to every request?
+      a: Run the check in the gateway with a nearby Redis, use pipelining, or give each node a small local token allowance that it replenishes from the shared store.
+    - q: What about distributed attacks from many IPs?
+      a: Per-key limits don't help; use network-level protection, a WAF with reputation rules, and global limits on the endpoint itself.
+  redFlags:
+    - In-memory counters on each server.
+    - Non-atomic read-then-write counters.
+    - Returning 500 or silently dropping instead of 429.
+  numbers:
+    - A Redis INCR costs well under a millisecond in the same zone.

@@ -1,0 +1,221 @@
+title: Transactional outbox
+hook: Save the order and announce it, both or neither, without a distributed transaction.
+minutes: 9
+learn:
+  - Why "write to the DB, then publish" loses or invents events
+  - Writing the event in the same transaction as the data
+  - The relay that publishes committed events
+  - Duplicate publishes and consumer deduplication
+  - Ordering, lag and cleanup
+
+diagram:
+  nodes:
+    - { id: api, type: service, label: Orders API, x: 0, y: 1 }
+    - { id: db, type: sql_db, label: Orders DB, sub: orders + outbox, x: 1, y: 1 }
+    - { id: relay, type: worker, label: Outbox relay, sub: polling or CDC, x: 2, y: 1 }
+    - { id: broker, type: event_stream, label: Event stream, x: 3, y: 1 }
+    - { id: consumer, type: worker, label: Email service, sub: dedupes event_id, x: 3, y: 2.2 }
+  edges:
+    - { id: api-db, from: api, to: db, label: one transaction }
+    - { id: api-broker, from: api, to: broker, label: publish, async: true, manual: true }
+    - { id: db-relay, from: db, to: relay, label: read new rows }
+    - { id: relay-broker, from: relay, to: broker, label: publish, async: true }
+    - { id: broker-consumer, from: broker, to: consumer, async: true }
+
+steps:
+  - title: Save it, then tell everyone
+    kind: setup
+    body: >-
+      When an order is created, other services (email, analytics, warehouse) need an `OrderCreated`
+      event. The obvious code: commit the order to the database, then publish the event to the broker.
+    add: [api, db, broker, consumer, api-broker]
+    flows:
+      - { edge: api-db, dots: 1 }
+      - { edge: api-broker, dots: 1 }
+      - { edge: broker-consumer, dots: 1 }
+    changes:
+      - "+ Commit, then publish"
+
+  - title: The dual-write gap
+    kind: problem
+    body: >-
+      The order commits, then the process crashes (or the broker is down) before publishing: the order
+      exists but **no one is told**. Flip the order and it is worse: publish first, then the commit fails,
+      and services act on an order that **never existed**. Two systems, no shared transaction.
+    status: { broker: hot }
+    badges:
+      api: { text: "crash after commit", tone: bad }
+      broker: { text: "OrderCreated never sent", tone: bad }
+    flows:
+      - { edge: api-db, dots: 1, tone: good }
+      - { edge: api-broker, dots: 1, tone: bad }
+    changes:
+      - "! Commit + publish can't be atomic"
+      - "! Lost events or phantom events"
+
+  - title: Write the event into the database
+    kind: technique
+    body: >-
+      In the **same transaction** that inserts the order, insert a row into an **outbox** table:
+      `event_id`, aggregate id, sequence, type and payload. Either both rows commit or neither does. The
+      API no longer talks to the broker at all, and can return the order even if the broker is down.
+    remove: [api-broker]
+    status: {}
+    badges:
+      db: { text: "orders + outbox · one COMMIT", tone: good }
+    flows:
+      - { edge: api-db, dots: 2, tone: good }
+    changes:
+      - "+ Outbox row in the same transaction"
+      - "= Order and event are atomic"
+
+  - title: A relay publishes what committed
+    kind: technique
+    body: >-
+      An **outbox relay** reads new outbox rows (by polling, or by tailing the database log with CDC),
+      publishes each event to the stream, and records progress once the broker acknowledges. If the
+      broker is down, it simply retries later; the events wait safely in the table.
+    add: [relay]
+    badges:
+      relay: { text: "published up to seq 9,412", tone: good }
+    flows:
+      - { edge: api-db, dots: 1 }
+      - { edge: db-relay, dots: 2 }
+      - { edge: relay-broker, dots: 2 }
+      - { edge: broker-consumer, dots: 2 }
+    changes:
+      - "+ Relay: read → publish → record progress"
+
+  - title: "Case: the relay crashes mid-way"
+    kind: case
+    body: >-
+      The relay publishes event e42, then crashes before recording that it did. On restart it publishes
+      e42 **again**. The outbox gives **at-least-once** delivery, never exactly-once, so duplicates are
+      expected.
+    status: { relay: hot }
+    badges:
+      relay: { text: "restart → e42 sent twice", tone: warn }
+    flows:
+      - { edge: relay-broker, dots: 2, tone: warn }
+    changes:
+      - "! Publish, crash, republish"
+
+  - title: Consumers deduplicate
+    kind: technique
+    body: >-
+      The email service records each processed `event_id` in its own database, **in the same
+      transaction** as its effect, and skips ids it has already seen. External effects (an email
+      provider, a payment) also need their own idempotency keys.
+    status: { consumer: focus }
+    badges:
+      consumer: { text: "e42 seen → skip", tone: good }
+    flows:
+      - { edge: broker-consumer, dots: 2, tone: good }
+    changes:
+      - "+ Dedupe table keyed by event_id"
+
+  - title: Keep events in order
+    kind: technique
+    body: >-
+      OrderCreated must not arrive after OrderCancelled. Give each aggregate's events an increasing
+      **sequence**, publish with the **aggregate id as the partition key**, so all events for one order
+      go to one partition in order. Consumers can ignore events older than what they have applied.
+    status: {}
+    badges:
+      broker: "key = order_id"
+      consumer: "o42: seq 1, 2, 3 in order"
+    flows:
+      - { edge: relay-broker, dots: 3 }
+      - { edge: broker-consumer, dots: 3 }
+    changes:
+      - "+ Per-aggregate sequence and partition key"
+
+  - title: Running it
+    kind: tradeoff
+    body: >-
+      The outbox adds a table that grows, a relay to operate, and a short delay. Monitor the **age of the
+      oldest unpublished event**, archive or delete published rows after your replay window, and version
+      event schemas so consumers can evolve.
+    badges:
+      relay: { text: "oldest unpublished: 2 s", tone: good }
+      db: "purge published after 7 d"
+    flows:
+      - { edge: db-relay, dots: 1 }
+      - { edge: relay-broker, dots: 1 }
+    changes:
+      - "# Monitor lag · clean up · version schemas"
+
+  - title: Recap
+    kind: recap
+    body: >-
+      Never commit and publish as two separate steps. Write the event to an outbox table in the same
+      transaction, let a relay publish committed events, and make consumers deduplicate. Order per
+      aggregate, and watch the relay's lag.
+    status: {}
+    flows:
+      - { edge: api-db, dots: 2, tone: good }
+      - { edge: db-relay, dots: 2 }
+      - { edge: relay-broker, dots: 2 }
+      - { edge: broker-consumer, dots: 2, tone: good }
+    changes:
+      - "= No lost events, no phantom events"
+
+takeaways:
+  - "Commit-then-publish is a **dual write**: events get lost or invented."
+  - Write an **outbox row** in the **same transaction** as the business data.
+  - A **relay** publishes committed rows and records progress.
+  - Delivery is **at least once**; consumers **dedupe by event_id**.
+  - Partition by **aggregate id** for order; monitor the **oldest unpublished** event.
+
+quiz:
+  - q: An API commits an order then crashes before publishing. What does the outbox pattern change?
+    options:
+      - Nothing; the event is lost
+      - The event was committed in the outbox with the order, so the relay will publish it
+      - The broker retries automatically
+      - The order is rolled back
+    answer: 1
+    why: The event row is part of the same transaction, so if the order exists, so does its event.
+  - q: Can the outbox relay publish an event twice?
+    options:
+      - No, never
+      - Yes, if it crashes after publishing but before recording progress
+      - Only if the database fails
+      - Only with polling
+    answer: 1
+    why: It is at-least-once delivery, which is why consumers must deduplicate.
+  - q: How do you keep events for one order in order?
+    options:
+      - Use one partition for everything
+      - Give each order's events a sequence and use order_id as the partition key
+      - Sort by timestamp in the consumer
+      - Publish slower
+    answer: 1
+    why: One partition per key preserves that key's order while still spreading orders across partitions.
+  - q: Which metric best shows the outbox is healthy?
+    options: [Number of orders, Age of the oldest unpublished event, Broker CPU, Table size]
+    answer: 1
+    why: If unpublished events are getting old, the relay or broker is stuck and consumers are falling behind.
+
+interview:
+  ask:
+    - Which state changes must other services hear about?
+    - How bad is a lost event versus a duplicate one?
+    - Does per-entity ordering matter?
+  say:
+    - "The order and an OrderCreated outbox row are written in one transaction; a relay publishes it to Kafka keyed by order_id."
+    - "Delivery is at-least-once, so consumers dedupe on event_id inside their own transaction."
+    - "We alert when the oldest unpublished outbox row is older than 30 seconds."
+  followUps:
+    - q: Polling relay or CDC?
+      a: Polling is simple (select unpublished rows by sequence every few hundred ms) but adds query load and latency. CDC tails the database log, with lower latency and no polling queries, but needs a connector to operate.
+    - q: Why not publish to the broker inside the database transaction?
+      a: The broker is not part of the transaction. If the commit then fails, the event is already out; if the publish hangs, it holds the transaction open.
+    - q: How is this different from CDC on the orders table?
+      a: CDC on business tables exposes internal schemas as events. An outbox lets you publish deliberate, versioned events and still use CDC as the transport.
+  redFlags:
+    - Commit then publish with no recovery.
+    - Assuming exactly-once delivery from the relay.
+    - No monitoring of outbox lag.
+  numbers:
+    - Polling relays typically run every 100 ms – 1 s; end-to-end lag is usually under a few seconds.

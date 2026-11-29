@@ -1,0 +1,246 @@
+title: Change data capture
+hook: The database already writes down every change. Read that log instead of writing twice.
+minutes: 9
+learn:
+  - Why dual writes to search, cache and warehouse drift
+  - Reading the database's own change log
+  - Snapshot first, then stream
+  - Replays, ordering and version-aware consumers
+  - Connector lag, log retention and schema coupling
+
+diagram:
+  nodes:
+    - { id: app, type: service, label: Hotel API, x: 0, y: 0 }
+    - { id: db, type: sql_db, label: Postgres, sub: write-ahead log, x: 1, y: 0 }
+    - { id: conn, type: worker, label: CDC connector, x: 2, y: 0 }
+    - { id: topic, type: event_stream, label: Change topics, sub: one per table, x: 2, y: 1.2 }
+    - { id: search, type: search_index, label: Search index, x: 1, y: 2.4 }
+    - { id: cache, type: cache, label: Cache, sub: invalidation, x: 2, y: 2.4 }
+    - { id: wh, type: data_warehouse, label: Warehouse, x: 3, y: 2.4 }
+  edges:
+    - { id: app-db, from: app, to: db, label: writes }
+    - { id: app-search, from: app, to: search, label: dual write, manual: true }
+    - { id: db-conn, from: db, to: conn, label: read the log }
+    - { id: conn-topic, from: conn, to: topic, async: true }
+    - { id: topic-search, from: topic, to: search, async: true }
+    - { id: topic-cache, from: topic, to: cache, async: true }
+    - { id: topic-wh, from: topic, to: wh, async: true }
+
+steps:
+  - title: Three copies to keep in sync
+    kind: setup
+    body: >-
+      Hotel availability lives in Postgres. Search, the cache and the analytics warehouse all need
+      to follow it. The first version has the API write to Postgres and then update search itself, and
+      more such calls for each new consumer.
+    add: [app, db, search, app-search]
+    flows:
+      - { edge: app-db, dots: 2 }
+      - { edge: app-search, dots: 2 }
+    changes:
+      - "+ API writes the DB and search separately"
+
+  - title: Dual writes drift
+    kind: problem
+    body: >-
+      When the search update fails, times out or races with another update, search shows rooms that
+      are gone. Nothing raises an error; the copies just slowly disagree. Every new consumer adds
+      another call to the API and another way to drift.
+    status: { search: hot }
+    badges:
+      search: { text: "shows sold-out room", tone: bad }
+    flows:
+      - { edge: app-db, dots: 2, tone: good }
+      - { edge: app-search, dots: 2, tone: bad }
+    changes:
+      - "! Separate writes, no shared transaction"
+
+  - title: Read the database's log
+    kind: technique
+    body: >-
+      Databases record every committed change in a log for durability and replication (Postgres's WAL,
+      MySQL's binlog). A **CDC connector** (such as Debezium) reads that log like a replica does. It sees
+      exactly what committed, in commit order, and nothing that rolled back. The API now writes only to
+      the database.
+    remove: [app-search]
+    add: [conn]
+    status: {}
+    badges:
+      conn: { text: "reading WAL at 0/3A1F…", tone: good }
+    flows:
+      - { edge: app-db, dots: 2 }
+      - { edge: db-conn, dots: 2 }
+    changes:
+      - "+ Connector tails the commit log"
+      - "= One write path in the API"
+
+  - title: Publish changes as events
+    kind: technique
+    body: >-
+      Each change becomes an event with the row's key, the operation (insert, update, delete), the new
+      (and often old) values, and its log position. Events go to a topic per table, keyed by primary key,
+      so changes to one row stay in order.
+    add: [topic]
+    badges:
+      topic: "hotels: key=h_88 · op=update · v12"
+    flows:
+      - { edge: db-conn, dots: 2 }
+      - { edge: conn-topic, dots: 2 }
+    changes:
+      - "+ Change events keyed by primary key"
+
+  - title: Many consumers, no extra code in the API
+    kind: technique
+    body: >-
+      Search updates its documents, the cache deletes stale keys, and the warehouse loads changes, each
+      reading the same topics at its own pace. Adding a consumer needs no change to the API.
+    add: [cache, wh]
+    badges:
+      search: { text: "lag ~1 s", tone: good }
+      wh: batch every 5 min
+    flows:
+      - { edge: topic-search, dots: 2 }
+      - { edge: topic-cache, dots: 2 }
+      - { edge: topic-wh, dots: 1, speed: slow }
+    changes:
+      - "+ Search, cache and warehouse all fed from CDC"
+
+  - title: Start with a snapshot
+    kind: technique
+    body: >-
+      A new consumer needs the existing rows, not only future changes. The connector first takes a
+      **consistent snapshot**, notes the log position it corresponds to, then streams changes from that
+      exact position, so nothing is skipped or missed in between.
+    status: { conn: focus }
+    badges:
+      conn: { text: "snapshot @ LSN 0/3A00 → stream", tone: good }
+    flows:
+      - { edge: db-conn, dots: 3 }
+      - { edge: conn-topic, dots: 3 }
+    changes:
+      - "+ Snapshot, then stream from its log position"
+
+  - title: "Case: an old change arrives late"
+    kind: case
+    body: >-
+      After a connector restart, events are replayed. Search receives version 12 ("sold out") and then
+      a replayed version 11 ("2 rooms left"). Applying it blindly would advertise rooms that are gone.
+      Consumers must be **idempotent and version-aware**: ignore any change older than the version
+      already applied.
+    status: { search: focus }
+    badges:
+      search: { text: "has v12 · ignore v11", tone: good }
+    flows:
+      - { edge: topic-search, dots: 2, tone: warn }
+    changes:
+      - "! Replays and duplicates happen"
+      - "+ Apply only if version > current"
+
+  - title: "Case: the connector falls behind"
+    kind: case
+    body: >-
+      The connector is down for a day. The database must keep its log until the connector reads it, so
+      the disk fills up. If the database instead discards the log, the connector has missed changes and
+      needs a fresh snapshot. Monitor connector lag and retained log size, and alert early.
+    status: { db: hot, conn: down }
+    badges:
+      db: { text: "retained WAL 180 GB", tone: bad }
+    metrics:
+      - { label: connector lag, value: 26 h, tone: bad }
+    flows:
+      - { edge: app-db, dots: 2 }
+    changes:
+      - "! Lagging connector = growing log or lost position"
+      - "+ Alert on lag and retained log size"
+
+  - title: Your tables become an API
+    kind: tradeoff
+    body: >-
+      CDC exposes internal table structure: rename a column and consumers break. Deletes arrive as
+      special tombstone events that consumers must handle. For events other teams depend on, publish
+      deliberate, versioned events through an **outbox** (often carried by CDC), and keep raw table CDC
+      for internal derived views.
+    status: {}
+    flows:
+      - { edge: conn-topic, dots: 1 }
+      - { edge: topic-search, dots: 1 }
+      - { edge: topic-wh, dots: 1 }
+    changes:
+      - "! Schema changes ripple to consumers"
+      - "# Public events → outbox; internal views → table CDC"
+
+  - title: Recap
+    kind: recap
+    body: >-
+      CDC turns the database's commit log into a stream of changes. Snapshot then stream, key events by
+      primary key, make consumers idempotent and version-aware, watch connector lag and log retention,
+      and use an outbox for public event contracts.
+    flows:
+      - { edge: app-db, dots: 2 }
+      - { edge: db-conn, dots: 2 }
+      - { edge: conn-topic, dots: 2 }
+      - { edge: topic-search, dots: 1 }
+      - { edge: topic-cache, dots: 1 }
+      - { edge: topic-wh, dots: 1 }
+    changes:
+      - "= One write, many consistent copies"
+
+takeaways:
+  - "**Dual writes** to derived stores drift silently."
+  - "**CDC** reads the database's commit log: only committed changes, in order."
+  - Start with a **consistent snapshot**, then stream from its log position.
+  - Consumers must be **idempotent and version-aware**; replays happen.
+  - Watch **connector lag and log retention**; use an **outbox** for public events.
+
+quiz:
+  - q: Why is CDC more reliable than having the API update search after each write?
+    options:
+      - It is faster
+      - It reads what actually committed, so failed or partial dual writes can't cause drift
+      - It needs no database
+      - It guarantees exactly-once delivery
+    answer: 1
+    why: The log is the source of truth for what committed; the connector can always resume from its position.
+  - q: Search has version 12 of a row and receives a replayed version 11. What should it do?
+    options: [Apply it, Ignore it because it is older, Delete the document, Stop the consumer]
+    answer: 1
+    why: Version-aware consumers only apply changes newer than what they already hold.
+  - q: The CDC connector has been down for hours. What risk grows?
+    options:
+      - Nothing; it catches up instantly
+      - Retained database log filling the disk, or log discarded so a re-snapshot is needed
+      - Duplicate primary keys
+      - Slower reads on replicas only
+    answer: 1
+    why: The database must keep log segments for the connector; if it can't, the connector loses its place.
+  - q: Another team wants stable OrderPlaced events. What should you give them?
+    options:
+      - Raw CDC of the orders table
+      - Versioned events from an outbox table
+      - Database credentials
+      - A nightly CSV
+    answer: 1
+    why: Outbox events are a deliberate contract, insulated from internal table changes.
+
+interview:
+  ask:
+    - Which systems derive data from this database?
+    - How fresh must they be?
+    - Who consumes the events? Internal views or other teams?
+  say:
+    - "Search, cache invalidation and the warehouse all consume CDC from Postgres via Debezium; the API only writes the database."
+    - "Consumers are version-aware, so replays after a restart can't roll anything back."
+    - "We alert on connector lag and retained WAL size."
+  followUps:
+    - q: How do you add CDC to a database that already has data?
+      a: Take a consistent snapshot tied to a log position, load it into the consumer, then stream changes from that position. Connectors such as Debezium do this as their initial phase.
+    - q: Are change events globally ordered?
+      a: Per table and key, yes, when keyed by primary key. Across tables and partitions there is no single global order, so consumers shouldn't rely on one.
+    - q: How do you handle deletes?
+      a: The connector emits a delete event (and usually a tombstone for compacted topics). Consumers remove the document or key; warehouses may keep a soft-deleted record.
+  redFlags:
+    - Dual writes from the API to every derived store.
+    - Consumers that blindly apply every event.
+    - No monitoring of connector lag.
+  numbers:
+    - CDC end-to-end lag is typically under a second to a few seconds.

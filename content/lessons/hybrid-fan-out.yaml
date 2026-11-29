@@ -1,0 +1,209 @@
+title: Hybrid fan-out
+hook: Push for ordinary accounts, pull for celebrities, and merge the two when the feed opens.
+minutes: 8
+learn:
+  - Why neither push nor pull works for everyone
+  - A delivery policy based on follower count and activity
+  - Merging pushed timelines with pulled celebrity posts
+  - Switching an account between modes without gaps
+  - What the extra complexity costs
+
+diagram:
+  nodes:
+    - { id: normal, type: mobile_client, label: Normal author, sub: 300 followers, x: 0, y: 0 }
+    - { id: celeb, type: mobile_client, label: Celebrity, sub: 5M followers, x: 0, y: 2 }
+    - { id: posts, type: service, label: Post service, sub: delivery policy, x: 1, y: 1 }
+    - { id: workers, type: worker, label: Fan-out workers, x: 2, y: 0 }
+    - { id: timelines, type: cache, label: Timelines, sub: pushed ids, x: 3, y: 0 }
+    - { id: celebidx, type: nosql_kv, label: Celebrity posts, sub: by author, x: 2, y: 2 }
+    - { id: feed, type: service, label: Feed service, sub: merge, x: 3, y: 1 }
+    - { id: reader, type: web_client, label: Reader, x: 3, y: 2.2 }
+  edges:
+    - { id: normal-posts, from: normal, to: posts }
+    - { id: celeb-posts, from: celeb, to: posts }
+    - { id: posts-workers, from: posts, to: workers, label: push mode, async: true }
+    - { id: workers-tl, from: workers, to: timelines }
+    - { id: posts-celeb, from: posts, to: celebidx, label: pull mode }
+    - { id: reader-feed, from: reader, to: feed }
+    - { id: feed-tl, from: feed, to: timelines, label: pushed page }
+    - { id: feed-celeb, from: feed, to: celebidx, label: recent from celebs }
+
+steps:
+  - title: Each pure approach breaks somewhere
+    kind: setup
+    body: >-
+      Push (fan-out on write) makes reads cheap but a celebrity post means millions of inserts. Pull
+      (fan-out on read) makes writes cheap but heavy readers pay on every open. Real follower counts are
+      wildly skewed, so most big feeds use **both**.
+    add: [normal, celeb, posts]
+    flows:
+      - { edge: normal-posts, dots: 1 }
+      - { edge: celeb-posts, dots: 1 }
+    changes:
+      - "# Push: bad for celebrities"
+      - "# Pull: bad for heavy readers"
+
+  - title: A delivery policy
+    kind: technique
+    body: >-
+      When a post is published, a **policy** decides its route from the author's eligible follower count,
+      how often they post, and the current fan-out backlog. A simple start: up to ~100k followers, **push**;
+      above that, **pull**. Store the policy version so decisions can be explained and changed.
+    status: { posts: focus }
+    badges:
+      posts: { text: "≤ 100k followers → push", tone: good }
+    flows:
+      - { edge: normal-posts, dots: 1 }
+      - { edge: celeb-posts, dots: 1 }
+    changes:
+      - "+ Versioned routing policy per author"
+
+  - title: Normal authors are pushed
+    kind: technique
+    body: >-
+      A normal author's post id is pushed into each follower's timeline, as in fan-out on write. Hundreds
+      of inserts per post is cheap, and their followers' feeds stay precomputed.
+    add: [workers, timelines]
+    status: {}
+    flows:
+      - { edge: normal-posts, dots: 1 }
+      - { edge: posts-workers, dots: 2 }
+      - { edge: workers-tl, dots: 3 }
+    changes:
+      - "+ Push path for ordinary accounts"
+
+  - title: Celebrities are stored once
+    kind: technique
+    body: >-
+      A celebrity's post skips fan-out entirely. It is written once into a per-author index of recent
+      posts. No 5 million inserts, no backlog for everyone else.
+    add: [celebidx]
+    badges:
+      celebidx: { text: "1 write instead of 5M", tone: good }
+    flows:
+      - { edge: celeb-posts, dots: 1 }
+      - { edge: posts-celeb, dots: 1, tone: good }
+    changes:
+      - "+ Pull path for high-fan-out accounts"
+
+  - title: Merge when the feed opens
+    kind: technique
+    body: >-
+      The feed service reads the reader's pushed page (say 30 ids), looks up which accounts they follow
+      in **pull mode** (usually a handful), fetches recent posts from each (say 20), and merges: about
+      70 candidates. Then it dedupes, hydrates and applies current privacy rules.
+    add: [feed, reader]
+    status: { feed: focus }
+    badges:
+      feed: { text: "30 pushed + 2 × 20 pulled = 70", tone: good }
+    flows:
+      - { edge: reader-feed, dots: 2 }
+      - { edge: feed-tl, dots: 2 }
+      - { edge: feed-celeb, dots: 2 }
+    changes:
+      - "+ Read = pushed page ∪ pulled celebrity posts"
+
+  - title: "Case: an author goes viral"
+    kind: case
+    body: >-
+      An author crosses 100k followers overnight and switches from push to pull. During the switch, a post
+      could be in neither path (a gap) or in both (a duplicate). Let the paths **overlap** for a while,
+      **dedupe by post id** at read time, and backfill a bounded window, so nothing disappears.
+    status: { posts: hot }
+    badges:
+      posts: { text: "author 77: push → pull", tone: warn }
+      feed: "dedupe by post id"
+    flows:
+      - { edge: posts-workers, dots: 1 }
+      - { edge: posts-celeb, dots: 1 }
+      - { edge: feed-tl, dots: 1 }
+      - { edge: feed-celeb, dots: 1 }
+    changes:
+      - "! Route changes risk gaps or duplicates"
+      - "+ Overlap window + dedupe"
+
+  - title: Two paths to run
+    kind: tradeoff
+    body: >-
+      Hybrid means two delivery paths, policy state, and monitoring that separates "post accepted",
+      "fan-out lag" and "what readers actually see". A bad threshold can overload either reads or writes.
+      Keep a replayable post event log so derived timelines can always be repaired.
+    status: {}
+    flows:
+      - { edge: posts-workers, dots: 2 }
+      - { edge: workers-tl, dots: 2 }
+      - { edge: feed-celeb, dots: 1 }
+    changes:
+      - "# More moving parts; tune thresholds with metrics"
+
+  - title: Recap
+    kind: recap
+    body: >-
+      Hybrid fan-out pushes ordinary posts into timelines and pulls celebrity posts at read time, chosen by
+      a versioned policy. Reads merge both, dedupe and filter. Handle route changes with overlap and
+      deduplication, and keep a replayable source to repair timelines.
+    flows:
+      - { edge: normal-posts, dots: 1 }
+      - { edge: posts-workers, dots: 1 }
+      - { edge: workers-tl, dots: 2 }
+      - { edge: celeb-posts, dots: 1 }
+      - { edge: posts-celeb, dots: 1 }
+      - { edge: reader-feed, dots: 2 }
+      - { edge: feed-tl, dots: 1 }
+      - { edge: feed-celeb, dots: 1 }
+    changes:
+      - "= Cheap writes for celebrities, cheap reads for everyone"
+
+takeaways:
+  - Push breaks on **celebrities**; pull breaks on **heavy readers**; hybrid uses both.
+  - A versioned **policy** routes each author (e.g. > 100k followers → pull).
+  - Reads **merge** the pushed page with recent posts from pull-mode followees.
+  - Switching modes needs an **overlap window** and **dedupe by post id**.
+  - Monitor fan-out lag and freshness; keep a **replayable** post log.
+
+quiz:
+  - q: In a hybrid feed, how is a post from a 10M-follower account delivered?
+    options:
+      - Pushed to all 10M timelines
+      - Stored once and merged into feeds at read time
+      - Emailed
+      - Dropped
+    answer: 1
+    why: High-fan-out authors use the pull path to avoid millions of inserts.
+  - q: A reader's pushed page has 30 ids and they follow 3 pull-mode accounts; you fetch 20 from each. How many candidates?
+    options: ["30", "60", "90", "600"]
+    answer: 2
+    why: 30 + 3 × 20 = 90 candidates before dedupe and filtering.
+  - q: What prevents duplicates while an author switches from push to pull?
+    options:
+      [
+        Deleting old timelines,
+        Deduplicating by post id at read time,
+        Pausing posting,
+        A bigger cache,
+      ]
+    answer: 1
+    why: During the overlap the same post may arrive by both paths; deduping by id hides that.
+
+interview:
+  ask:
+    - What does the follower-count distribution look like?
+    - How fresh must feeds be after a celebrity posts?
+    - What is the fan-out worker budget?
+  say:
+    - "Authors under 100k followers are pushed into Redis timelines; above that, their posts stay in an author index and are merged at read time."
+    - "A feed read takes 30 pushed ids plus 20 recent posts from each followed celebrity, then dedupes and filters."
+    - "The threshold is a versioned policy, and switching uses an overlap window with dedupe."
+  followUps:
+    - q: How do you choose the threshold?
+      a: Compare the cost of pushing (followers × inserts and the lag it causes) with the read-time merge cost across active readers, and tune it with metrics. Activity matters too; a dormant celebrity costs little either way.
+    - q: What if a reader follows hundreds of celebrities?
+      a: Their read merge gets expensive, so precompute part of it (for example, a periodically refreshed merged list for that reader) or cap how many pull sources are merged per page.
+    - q: How do deletions work across both paths?
+      a: Both paths store ids only; hydration checks the post's current state, so a deleted post is filtered regardless of how it arrived.
+  redFlags:
+    - Hard-coded thresholds with no monitoring.
+    - Gaps or duplicates when an account changes mode.
+    - Forgetting dedupe and privacy checks at merge time.
+  numbers:
+    - "Read candidates = pushed page + pull-mode followees × recent ids each."

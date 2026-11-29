@@ -1,0 +1,228 @@
+title: Geo indexing
+hook: '"Drivers within 2 km" is a 2-D question. Turn the map into cells a normal index can search.'
+minutes: 9
+learn:
+  - Why latitude and longitude indexes are not enough
+  - Geohash cells and prefix search
+  - Neighbour cells at the edges
+  - Quadtrees, S2 and H3 for uneven density
+  - In-memory indexes for moving objects
+
+diagram:
+  nodes:
+    - { id: rider, type: mobile_client, label: Rider, sub: needs a car, x: 0, y: 1 }
+    - { id: api, type: service, label: Nearby API, x: 1, y: 1 }
+    - { id: db, type: sql_db, label: Places DB, sub: restaurants, x: 2, y: 2 }
+    - { id: geo, type: geo_index, label: Driver index, sub: in memory, x: 2, y: 0 }
+    - { id: drivers, type: mobile_client, label: Drivers, sub: ping every 4 s, x: 3, y: 0 }
+    - { id: eta, type: service, label: Routing / ETA, x: 3, y: 1 }
+  edges:
+    - { id: rider-api, from: rider, to: api, label: nearby? }
+    - { id: api-db, from: api, to: db }
+    - { id: api-geo, from: api, to: geo, label: cells near me }
+    - { id: drivers-geo, from: drivers, to: geo, label: location ping }
+    - { id: api-eta, from: api, to: eta, label: rank by ETA, manual: true }
+
+steps:
+  - title: Find what is near me
+    kind: setup
+    body: >-
+      A food app shows restaurants within 2 km. The first try computes the distance from the user to
+      **every** restaurant and keeps the close ones. With 2 million restaurants, that is 2 million
+      distance calculations per search.
+    add: [rider, api, db]
+    status: { db: hot }
+    badges:
+      db: { text: "distance() on 2M rows", tone: bad }
+    flows:
+      - { edge: rider-api, dots: 2 }
+      - { edge: api-db, dots: 3, speed: slow, tone: bad }
+    changes:
+      - "! Full scan with a distance formula"
+
+  - title: Two 1-D indexes do not make a 2-D one
+    kind: problem
+    body: >-
+      An index on latitude finds a horizontal stripe of the world; one on longitude finds a vertical
+      stripe. The database can use one, then filter the other, but a stripe across a whole country
+      is still huge. B-tree indexes sort along one dimension; "near" is two-dimensional.
+    badges:
+      db: { text: "lat stripe = 40k rows", tone: warn }
+    flows:
+      - { edge: api-db, dots: 2, tone: warn }
+    changes:
+      - "# 1-D index on a 2-D question"
+
+  - title: "Geohash: name the cells"
+    kind: technique
+    body: >-
+      A **geohash** repeatedly splits the map into a grid and encodes a point's cell as a short
+      string. Each extra character is a smaller cell, and **places in the same cell share a
+      prefix**. Store the geohash in a normal indexed column and search by prefix: one cheap index
+      range finds everything in the cell.
+    status: {}
+    badges:
+      db: { text: "WHERE geohash LIKE 'tdr1y%'", tone: good }
+    flows:
+      - { edge: api-db, dots: 2, tone: good }
+    metrics:
+      - { label: cell size (6 chars), value: ~1.2 × 0.6 km }
+    changes:
+      - "+ geohash column with a B-tree index"
+      - "= Near ≈ shares a prefix"
+
+  - title: "Case: the restaurant across the street"
+    kind: case
+    body: >-
+      The user stands at the edge of a cell. A restaurant 50 m away sits in the next cell and has a
+      different prefix, so a single-cell search misses it. Always search the user's cell **plus its 8
+      neighbours**, then compute exact distances on that small candidate set.
+    badges:
+      api: { text: 9 cells → filter by distance, tone: good }
+    flows:
+      - { edge: api-db, dots: 3, tone: good }
+    changes:
+      - "+ Query the cell and 8 neighbours"
+      - "~ Exact distance only on candidates"
+
+  - title: Cities are crowded, oceans are empty
+    kind: tradeoff
+    body: >-
+      Fixed-size cells are uneven: one cell downtown holds 3,000 places, one in the countryside holds
+      none. A **quadtree** keeps splitting a cell only while it has too many points, so dense areas get
+      small cells. Large systems use hierarchical cell systems on the sphere such as **S2** or **H3**.
+    badges:
+      db: "quadtree: split cells over 100 places"
+    flows:
+      - { edge: api-db, dots: 2 }
+    changes:
+      - "# Fixed grid: simple, uneven"
+      - "# Quadtree / S2 / H3: adapt to density"
+
+  - title: Drivers move every few seconds
+    kind: problem
+    body: >-
+      For ride-hailing the points move. 500,000 drivers pinging every 4 seconds is **125,000 location
+      updates per second**, each changing an indexed column. A disk database rewriting its index that
+      often falls over, and most of the data is stale within seconds anyway.
+    add: [drivers]
+    status: { drivers: hot }
+    badges:
+      drivers: { text: "500k × every 4 s", tone: warn }
+    metrics:
+      - { label: updates, value: 125k/s, tone: bad }
+    flows:
+      - { edge: rider-api, dots: 2 }
+    changes:
+      - "! Constant moves = constant index rewrites"
+
+  - title: Keep moving things in memory
+    kind: technique
+    body: >-
+      Keep driver positions in an **in-memory geo index** (Redis GEO, or an in-memory grid per city).
+      Each ping overwrites the driver's cell; entries expire if a driver stops pinging. Partition by
+      city or region so each shard handles its own area. Trips and payments still go to a durable
+      database.
+    add: [geo]
+    status: {}
+    badges:
+      geo: { text: "TTL 30 s · sharded by city", tone: good }
+    flows:
+      - { edge: drivers-geo, dots: 5, speed: fast }
+      - { edge: api-geo, dots: 2, tone: good }
+    changes:
+      - "+ In-memory index, overwritten per ping"
+      - "+ Stale drivers expire"
+
+  - title: Nearest is not the same as quickest
+    kind: technique
+    body: >-
+      The closest driver might be across a river. Use the geo index to get **candidates** (say the
+      nearest 20), then ask a routing service for real **ETAs** and pick the best. Cheap filter first,
+      expensive ranking on a small set.
+    add: [eta, api-eta]
+    badges:
+      eta: { text: "20 candidates → ETA", tone: good }
+    flows:
+      - { edge: api-geo, dots: 2 }
+      - { edge: api-eta, dots: 2 }
+    changes:
+      - "+ Candidates from the index, ranking by ETA"
+
+  - title: Recap
+    kind: recap
+    body: >-
+      Turn 2-D search into cell lookups: geohash prefixes (plus 8 neighbours) or adaptive cells such
+      as quadtrees, S2 and H3. Static places live in a database with a cell column; moving objects
+      live in an in-memory index with TTLs. Filter by cell, then rank precisely.
+    status: {}
+    flows:
+      - { edge: rider-api, dots: 2 }
+      - { edge: api-geo, dots: 2, tone: good }
+      - { edge: drivers-geo, dots: 3 }
+      - { edge: api-eta, dots: 1 }
+      - { edge: api-db, dots: 1 }
+    changes:
+      - "= Cell lookup → candidates → exact ranking"
+
+takeaways:
+  - "Latitude and longitude B-trees do not answer **near**; map points to **cells**."
+  - "**Geohash**: nearby places share a prefix; search the cell **plus 8 neighbours**."
+  - "**Quadtrees, S2, H3** adapt cell size to density."
+  - "**Moving** objects belong in an **in-memory** index with TTLs, sharded by region."
+  - Filter by cell for candidates, then rank by exact distance or **ETA**.
+
+quiz:
+  - q: Why search neighbouring geohash cells as well as the user's own?
+    options:
+      - To get more results for ads
+      - A nearby place can fall in the next cell with a different prefix
+      - Geohashes are inaccurate
+      - The index requires it
+    answer: 1
+    why: Cell borders are arbitrary; someone at the edge is close to places in adjacent cells.
+  - q: Where should 100,000 location updates per second go?
+    options:
+      - A relational table with a spatial index
+      - An in-memory geo index with expiry, sharded by region
+      - Object storage
+      - A data warehouse
+    answer: 1
+    why: Positions change constantly and go stale quickly, so a fast in-memory index fits; durable storage is for trips, not pings.
+  - q: Fixed-size cells hold 5,000 places downtown and 0 in rural areas. What helps?
+    options: [Bigger cells everywhere, A quadtree or hierarchical cells, A cache, More replicas]
+    answer: 1
+    why: Adaptive cells split dense areas finer and keep sparse areas coarse.
+  - q: The nearest driver by straight line is across a river. How do you choose?
+    options:
+      - Always pick the straight-line nearest
+      - Take nearby candidates from the index, then rank by routing ETA
+      - Pick randomly
+      - Expand the radius
+    answer: 1
+    why: The index is a cheap filter; real travel time decides the best match.
+
+interview:
+  ask:
+    - Are the points static (shops) or moving (drivers)?
+    - What radius, and how many results?
+    - How often do positions update, and how many objects?
+    - Do we rank by distance or travel time?
+  say:
+    - "Restaurants store a geohash column; I query the user's cell and its 8 neighbours, then filter by exact distance."
+    - "Driver locations live in Redis GEO sharded by city, with a 30 second TTL so offline drivers disappear."
+    - "Matching takes the 20 nearest candidates and ranks them by ETA from the routing service."
+  followUps:
+    - q: What geohash precision would you use?
+      a: Pick the length whose cell is roughly the search radius, for example 5–6 characters for a few kilometres, then search neighbours. If results are too few, step up one level and widen.
+    - q: How do you handle a city boundary between shards?
+      a: Query every shard whose region overlaps the search circle and merge results; a small border overlap is acceptable.
+    - q: What happens if the in-memory index is lost?
+      a: Drivers ping every few seconds, so it rebuilds itself within one ping interval. Keep replicas for faster recovery, but no durable copy is needed.
+  redFlags:
+    - Scanning all points with a distance formula.
+    - Storing high-frequency pings in a disk database index.
+    - Forgetting the neighbouring cells.
+  numbers:
+    - A 6-character geohash cell is about 1.2 km × 0.6 km; 5 characters about 5 km × 5 km.
+    - Updates per second = moving objects ÷ ping interval.

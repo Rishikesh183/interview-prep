@@ -1,0 +1,220 @@
+title: Backpressure and load shedding
+hook: When work arrives faster than you can finish it, saying no early beats saying yes too late.
+minutes: 9
+learn:
+  - What happens when arrivals exceed capacity
+  - Why unbounded queues turn overload into stale work
+  - Bounded queues and deadlines
+  - Rejecting early, priorities and per-tenant budgets
+  - Pushing back on producers
+
+diagram:
+  nodes:
+    - { id: clients, type: web_client, label: Clients, x: 0, y: 1 }
+    - { id: api, type: service, label: Ingest API, sub: admission control, x: 1, y: 1 }
+    - { id: queue, type: message_queue, label: Job queue, x: 2, y: 1 }
+    - { id: workers, type: worker, label: Workers, sub: "1,000 jobs/s max", x: 3, y: 1 }
+    - { id: db, type: sql_db, label: Downstream DB, x: 3, y: 2.2 }
+    - { id: bulk, type: message_queue, label: Bulk lane, sub: low priority, x: 2, y: 2.2 }
+  edges:
+    - { id: c-api, from: clients, to: api }
+    - { id: api-q, from: api, to: queue, async: true }
+    - { id: q-w, from: queue, to: workers, async: true }
+    - { id: w-db, from: workers, to: db }
+    - { id: api-bulk, from: api, to: bulk, label: bulk jobs, async: true, manual: true }
+    - { id: bulk-w, from: bulk, to: workers, async: true, manual: true }
+
+steps:
+  - title: Arrivals beat capacity
+    kind: setup
+    body: >-
+      Workers can finish 1,000 jobs a second. A marketing push sends **1,200**. The difference has to go
+      somewhere, and right now it piles up in the queue.
+    add: [clients, api, queue, workers, db]
+    status: { queue: hot }
+    flows:
+      - { edge: c-api, dots: 5, speed: fast }
+      - { edge: api-q, dots: 5, speed: fast }
+      - { edge: q-w, dots: 4 }
+      - { edge: w-db, dots: 3 }
+    metrics:
+      - { label: arriving, value: "1,200/s", tone: warn }
+      - { label: completing, value: "1,000/s" }
+    changes:
+      - "! Backlog grows by 200 jobs every second"
+
+  - title: The queue hides the problem
+    kind: problem
+    body: >-
+      After 30 seconds the backlog is 6,000 jobs: about **6 seconds** of work before any new job even
+      starts. After 10 minutes, new jobs wait 2 minutes. Users have given up and retried, adding more
+      work. An **unbounded queue** does not absorb overload; it converts it into stale work, memory growth
+      and eventually a crash.
+    badges:
+      queue: { text: "backlog 6,000 · wait 6 s", tone: bad }
+    metrics:
+      - { label: queue wait, value: 6 s → 2 min, tone: bad }
+    flows:
+      - { edge: api-q, dots: 5, speed: fast, tone: warn }
+      - { edge: q-w, dots: 4, tone: warn }
+    changes:
+      - "! Latency first, then memory, then failure"
+    tip: Watch queue age and in-flight work, not just CPU. A queue at 30% CPU can still be drowning.
+
+  - title: Scaling out is not instant
+    kind: insight
+    body: >-
+      Autoscaling helps, but new workers take minutes to start, and often the real bottleneck is
+      downstream: more workers just hammer the database harder. You need a plan for the minutes before
+      capacity arrives, and for when it cannot arrive at all.
+    status: { db: hot, queue: hot }
+    badges:
+      db: { text: "connections maxed", tone: bad }
+    flows:
+      - { edge: q-w, dots: 5 }
+      - { edge: w-db, dots: 5, tone: bad }
+    changes:
+      - "# Autoscaling lags; downstream limits remain"
+
+  - title: Bound the queue, give work a deadline
+    kind: technique
+    body: >-
+      Set a **delay budget**: if jobs should start within 2 seconds, the queue may hold about 2,000 jobs at
+      this rate. Beyond that, refuse new work. Attach a **deadline** to each job and drop any job whose
+      deadline has passed before a worker picks it up; nobody wants its result anymore.
+    status: {}
+    badges:
+      queue: { text: "max 2,000 · drop if > 2 s old", tone: good }
+    flows:
+      - { edge: api-q, dots: 4 }
+      - { edge: q-w, dots: 4, tone: good }
+    metrics:
+      - { label: queue wait, value: ≤ 2 s, tone: good }
+    changes:
+      - "+ Queue limit from a delay budget"
+      - "+ Expired work is dropped, not done"
+
+  - title: Reject early and cheaply
+    kind: technique
+    body: >-
+      When the queue is full, the API rejects at the door: **429** when a client is over its quota,
+      **503** when the whole system is out of capacity, both with Retry-After. Rejecting costs microseconds
+      and keeps every accepted request fast. Some requests fail so the rest succeed.
+    status: { api: focus }
+    badges:
+      clients: { text: "503 · Retry-After: 5 (15%)", tone: warn }
+    flows:
+      - { edge: c-api, dots: 5, speed: fast }
+      - { edge: c-api, dots: 1, back: true, tone: warn }
+      - { edge: api-q, dots: 4, tone: good }
+    changes:
+      - "+ Admission control at the edge"
+      - "= Accepted work stays timely"
+
+  - title: Not all work is equal
+    kind: technique
+    body: >-
+      Shed the least important work first. Put bulk jobs (exports, reindexing) in a **separate lane** with
+      its own capacity share, give each tenant a concurrency budget so one customer cannot fill the queue,
+      and protect checkout over newsletters.
+    add: [bulk, api-bulk, bulk-w]
+    status: {}
+    badges:
+      bulk: { text: "paused under load", tone: warn }
+      queue: { text: "interactive first", tone: good }
+    flows:
+      - { edge: api-q, dots: 3 }
+      - { edge: q-w, dots: 3, tone: good }
+      - { edge: api-bulk, dots: 1, speed: slow }
+    changes:
+      - "+ Priority lanes and per-tenant budgets"
+
+  - title: Push back on the producer
+    kind: technique
+    body: >-
+      Where the protocol allows, slow the producer down instead of dropping: consumers **pull** only what
+      they can handle, streams use credits or windows, and TCP itself slows a sender when the receiver's
+      buffer fills. That is **backpressure**: pressure flows upstream to the source.
+    badges:
+      api: "pull 100 at a time"
+    flows:
+      - { edge: api-q, dots: 2, speed: slow }
+      - { edge: q-w, dots: 3 }
+    changes:
+      - "+ Consumers pull at their own pace"
+
+  - title: Retries can make it worse
+    kind: tradeoff
+    body: >-
+      Rejected clients retry. If they all retry immediately, the load doubles. Retry only retryable errors,
+      with **exponential backoff and jitter**, and keep a **retry budget** (say, retries at most 10% of
+      traffic). Poison jobs that always fail belong in a dead-letter queue, not on endless retry.
+    flows:
+      - { edge: c-api, dots: 3 }
+      - { edge: api-q, dots: 3 }
+      - { edge: q-w, dots: 3 }
+    changes:
+      - "# Backoff + jitter + retry budget"
+
+  - title: Recap
+    kind: recap
+    body: >-
+      When arrivals exceed capacity, an unbounded queue only delays the failure. Bound queues from a delay
+      budget, drop expired work, reject early with 429/503, prioritise and budget by tenant, push back where
+      you can, and keep retries in check.
+    flows:
+      - { edge: c-api, dots: 3 }
+      - { edge: api-q, dots: 3, tone: good }
+      - { edge: q-w, dots: 3, tone: good }
+      - { edge: w-db, dots: 2 }
+    changes:
+      - "= Overload degrades gracefully"
+
+takeaways:
+  - Backlog grows by **arrivals − capacity** every second.
+  - "**Unbounded queues** turn overload into stale work and memory growth."
+  - Bound queues from a **delay budget**; drop jobs past their **deadline**.
+  - Reject early with **429/503 + Retry-After**; prioritise and budget per tenant.
+  - Prefer **pull-based backpressure**; keep retries in a **budget** with jitter.
+
+quiz:
+  - q: Jobs arrive at 1,500/s and workers finish 1,000/s. How big is the backlog after one minute?
+    options: ["500", "30,000", "60,000", "90,000"]
+    answer: 1
+    why: The backlog grows by 500 jobs per second; 500 × 60 = 30,000.
+  - q: Why is an unbounded queue a poor answer to overload?
+    options:
+      - Queues are slow
+      - It makes every job wait longer and keeps work nobody needs anymore
+      - It loses messages
+      - It needs more workers
+    answer: 1
+    why: Latency grows without limit, and by the time old jobs run their callers have often given up.
+  - q: Which status code fits "the system is out of capacity, try later"?
+    options: ["400", "404", "503 with Retry-After", "200"]
+    answer: 2
+    why: 503 signals temporary unavailability; Retry-After tells clients when to come back.
+
+interview:
+  ask:
+    - What is the sustained and peak arrival rate versus capacity?
+    - How long can a job wait before its result is useless?
+    - Are some customers or job types more important?
+  say:
+    - "The queue is bounded at about 2 seconds of work; above that the API returns 503 with Retry-After."
+    - "Each job carries a deadline and workers drop expired jobs."
+    - "Bulk exports run in a separate lane with a fixed share, and each tenant has a concurrency limit."
+  followUps:
+    - q: How do you size the queue limit?
+      a: Multiply the acceptable queueing delay by the service rate. Two seconds at 1,000 jobs/s is about 2,000 jobs.
+    - q: How do you keep one tenant from starving others?
+      a: Per-tenant quotas and concurrency limits at admission, and fair scheduling (for example a queue per tenant served round-robin).
+    - q: Isn't rejecting requests bad for users?
+      a: A fast, honest rejection with Retry-After is better than a timeout for everyone. Shedding a little keeps most requests within their deadline.
+  redFlags:
+    - Unbounded queues as the overload plan.
+    - Monitoring only CPU, not queue age.
+    - Immediate retries with no backoff or budget.
+  numbers:
+    - "Queue limit ≈ delay budget × service rate."
+    - "Backlog growth per second = arrival rate − service rate."

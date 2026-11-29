@@ -1,0 +1,255 @@
+title: Consistent hashing
+hook: Add or remove a server and move a sliver of the keys, not almost all of them.
+minutes: 8
+learn:
+  - Why hash mod N reshuffles everything on resize
+  - How the hash ring assigns keys to servers
+  - What moves when a server joins or leaves
+  - Virtual nodes for even load
+  - Replicas on the ring, and what it does not fix
+
+diagram:
+  nodes:
+    - { id: router, type: service, label: Client / router, sub: knows the ring, x: 1.5, y: 1.5 }
+    - { id: a, type: cache, label: Server A, x: 1.5, y: 0 }
+    - { id: e, type: cache, label: Server E, sub: new, x: 2.75, y: 0.5 }
+    - { id: b, type: cache, label: Server B, x: 3, y: 1.5 }
+    - { id: c, type: cache, label: Server C, x: 1.5, y: 3 }
+    - { id: d, type: cache, label: Server D, x: 0, y: 1.5 }
+  edges:
+    - { id: r-a, from: router, to: a }
+    - { id: r-b, from: router, to: b }
+    - { id: r-c, from: router, to: c }
+    - { id: r-d, from: router, to: d }
+    - { id: r-e, from: router, to: e }
+    - { id: ab, from: a, to: b, async: true, manual: true }
+    - { id: bc, from: b, to: c, async: true, manual: true }
+    - { id: cd, from: c, to: d, async: true, manual: true }
+    - { id: da, from: d, to: a, async: true, manual: true }
+    - { id: ae, from: a, to: e, async: true, manual: true }
+    - { id: eb, from: e, to: b, async: true, manual: true }
+
+steps:
+  - title: Four cache servers, hash mod 4
+    kind: setup
+    body: >-
+      A cache cluster has four servers. To find a key's server the client computes
+      `hash(key) mod 4`. Keys spread evenly and every client agrees without asking anyone.
+    add: [router, a, b, c, d]
+    badges:
+      router: "server = hash(key) mod 4"
+    flows:
+      - { edge: r-a, dots: 1 }
+      - { edge: r-b, dots: 1 }
+      - { edge: r-c, dots: 1 }
+      - { edge: r-d, dots: 1 }
+    changes:
+      - "+ 4 servers, mod-N placement"
+
+  - title: Adding a fifth server breaks the cache
+    kind: problem
+    body: >-
+      Traffic grows and you add a server, so the formula becomes `mod 5`. For about **80%** of keys
+      the answer changes, so they are looked up on the wrong server: a sudden flood of cache misses
+      that lands on the database all at once.
+    status: { router: hot }
+    badges:
+      router: { text: "mod 4 → mod 5", tone: bad }
+    flows:
+      - { edge: r-a, dots: 2, tone: bad }
+      - { edge: r-b, dots: 2, tone: bad }
+      - { edge: r-c, dots: 2, tone: bad }
+      - { edge: r-d, dots: 2, tone: bad }
+    metrics:
+      - { label: keys moved, value: ~80%, tone: bad }
+    changes:
+      - "! Changing N remaps almost every key"
+
+  - title: Put servers and keys on a ring
+    kind: technique
+    body: >-
+      Hash both servers and keys onto the same circle of numbers (say 0 to 2³² wrapping around). A
+      key belongs to the **first server clockwise** from its position. Each server owns the arc
+      between its predecessor and itself.
+    status: {}
+    add: [ab, bc, cd, da]
+    badges:
+      a: owns arc D→A
+      b: owns arc A→B
+      c: owns arc B→C
+      d: owns arc C→D
+      router: "key → next server clockwise"
+    flows:
+      - { edge: r-b, dots: 2 }
+    changes:
+      - "+ Hash ring shared by servers and keys"
+      - "~ Key → first server clockwise"
+
+  - title: A new server takes one slice
+    kind: insight
+    body: >-
+      Server E lands on the ring between A and B. It takes over only the keys between A and itself,
+      which used to belong to B. Every other key stays put. With N servers, adding one moves about
+      **1/N** of the keys instead of nearly all of them.
+    remove: [ab]
+    add: [e, ae, eb]
+    status: { e: focus }
+    badges:
+      e: { text: takes part of B's arc, tone: good }
+      b: gives a slice to E
+    flows:
+      - { edge: r-e, dots: 2, tone: good }
+      - { edge: r-b, dots: 1 }
+    metrics:
+      - { label: keys moved, value: ~20%, tone: good }
+    changes:
+      - "+ Server E between A and B"
+      - "= Only keys in A→E move (from B)"
+
+  - title: "Case: a server leaves"
+    kind: case
+    body: >-
+      Server C crashes. Its arc passes to the next server clockwise, D. Keys on every other server are
+      unaffected. That is good for stability, but D now carries two arcs, roughly double its load.
+    remove: [bc, cd]
+    status: { c: down, d: hot }
+    badges:
+      d: { text: "own arc + C's arc", tone: warn }
+    flows:
+      - { edge: r-d, dots: 4, tone: warn }
+      - { edge: r-a, dots: 1 }
+      - { edge: r-b, dots: 1 }
+      - { edge: r-e, dots: 1 }
+    changes:
+      - "! C's keys move to its clockwise neighbour"
+      - "! That neighbour's load jumps"
+
+  - title: Virtual nodes even it out
+    kind: technique
+    body: >-
+      With one point per server, arcs are random lengths and load is lopsided, and a failure dumps
+      everything on one neighbour. Give each server **many points** on the ring (say 100–200
+      **virtual nodes**). Each server owns many small arcs, load evens out, and a failed server's
+      keys spread over all the others. Bigger machines can simply get more points.
+    status: {}
+    badges:
+      a: { text: 150 vnodes, tone: good }
+      b: { text: 150 vnodes, tone: good }
+      d: { text: 150 vnodes, tone: good }
+      e: { text: 300 vnodes (bigger), tone: good }
+    flows:
+      - { edge: r-a, dots: 2 }
+      - { edge: r-b, dots: 2 }
+      - { edge: r-d, dots: 2 }
+      - { edge: r-e, dots: 3 }
+    changes:
+      - "+ Many virtual nodes per server"
+      - "= Even load; failures spread across everyone"
+
+  - title: Replicas on the ring
+    kind: technique
+    body: >-
+      For durability, store each key on its owner **and the next N−1 distinct servers** clockwise.
+      If the owner dies, the next server already has a copy. This is how Dynamo-style databases such
+      as Cassandra place replicas.
+    badges:
+      router: "key k → E, B, D (RF 3)"
+    flows:
+      - { edge: r-e, dots: 2, tone: good }
+      - { edge: r-b, dots: 1, tone: good }
+      - { edge: r-d, dots: 1, tone: good }
+    changes:
+      - "+ Replication factor 3 = owner + next 2 clockwise"
+
+  - title: What the ring does not solve
+    kind: tradeoff
+    body: >-
+      Every client must agree on who is on the ring, so membership has to be shared, through a
+      coordinator or gossip. And hashing spreads **keys**, not **popularity**: one viral key still
+      lands on one server. Hot keys need caching, replication or splitting on top.
+    status: { b: hot }
+    badges:
+      b: { text: hot key lives here, tone: bad }
+    flows:
+      - { edge: r-b, dots: 5, speed: fast, tone: bad }
+    changes:
+      - "# Membership must be agreed (gossip or coordinator)"
+      - "! Hot keys still overload one server"
+
+  - title: Recap
+    kind: recap
+    body: >-
+      Consistent hashing places servers and keys on a ring; a key belongs to the next server
+      clockwise. Joining or leaving moves about 1/N of the keys. Virtual nodes even out load,
+      replicas sit on the next servers, and hot keys still need their own fix.
+    status: {}
+    flows:
+      - { edge: r-a, dots: 1 }
+      - { edge: r-b, dots: 1 }
+      - { edge: r-d, dots: 1 }
+      - { edge: r-e, dots: 1 }
+    changes:
+      - "= Resize without a miss storm"
+
+takeaways:
+  - "**mod N** remaps almost every key when N changes."
+  - On a **ring**, a key belongs to the next server clockwise; adding or removing one moves ~**1/N** of keys.
+  - "**Virtual nodes** even out load and spread a failed server's keys."
+  - Replicas go on the **next N−1** servers clockwise.
+  - Membership must be shared; **hot keys** are not fixed by hashing.
+
+quiz:
+  - q: With 10 servers on a consistent-hash ring, you add an 11th. About how many keys move?
+    options: [About 1/11, About half, About 90%, All of them]
+    answer: 0
+    why: The new server takes only the keys on its arc, about 1/N of the total.
+  - q: Why use virtual nodes?
+    options:
+      - To store more data
+      - To even out load and spread a failed server's keys across many servers
+      - To make hashing faster
+      - To avoid replication
+    answer: 1
+    why: Many small arcs per server average out, and a failure hands its many arcs to many different neighbours.
+  - q: Server C fails on a ring without virtual nodes. Where do its keys go?
+    options:
+      [
+        Spread evenly to all servers,
+        To the next server clockwise,
+        They are lost forever,
+        To the router,
+      ]
+    answer: 1
+    why: Each key belongs to the first server clockwise, so C's whole arc falls to its successor.
+  - q: One key receives 40% of all traffic. Does consistent hashing help?
+    options:
+      - Yes, it spreads that key over all servers
+      - No, a single key still maps to one server; use caching or key splitting
+      - Yes, with virtual nodes
+      - Only with replication factor 1
+    answer: 1
+    why: Hashing decides where a key lives, but one key still lives in one place.
+
+interview:
+  ask:
+    - How often do nodes join or leave?
+    - Is this a cache (misses are tolerable) or a database (data must move)?
+    - Are some keys much hotter than others?
+  say:
+    - "I'll place cache nodes on a consistent-hash ring with about 150 virtual nodes each, so adding a node moves roughly 1/N of keys."
+    - "Each key is replicated to the next two distinct nodes clockwise."
+    - "Hot keys get a local cache in the app tier, because hashing won't spread them."
+  followUps:
+    - q: How do clients know the ring?
+      a: Either a coordinator (ZooKeeper, etcd) publishes membership and clients watch it, or nodes gossip membership among themselves and clients ask any node. Clients route with their cached copy and refresh on errors.
+    - q: How is this different from fixed logical partitions?
+      a: Fixed partitions (say 1,024) are assigned to nodes in a table and moved whole. It achieves the same goal with explicit control, which many databases prefer. The ring derives ownership from hashing instead.
+    - q: What happens to data when a node joins a database ring?
+      a: It streams the keys for its new arcs from the current owners before taking traffic, while the old owners keep serving until the handoff completes.
+  redFlags:
+    - Using mod N for a cache or database that will resize.
+    - Forgetting virtual nodes and expecting even load.
+    - Claiming consistent hashing fixes hot keys.
+  numbers:
+    - 100–200 virtual nodes per server is a common setting.
+    - Adding one node to N moves about 1/(N+1) of the keys.

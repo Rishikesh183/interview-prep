@@ -1,0 +1,218 @@
+title: Fan-out on write
+hook: Do the work when someone posts, so opening the feed is a single cheap read.
+minutes: 9
+learn:
+  - Precomputed timelines and why reads become trivial
+  - The write path from post to every follower
+  - Write amplification maths
+  - The celebrity problem
+  - Safe replays, caps and permission checks at read time
+
+diagram:
+  nodes:
+    - { id: author, type: mobile_client, label: Author, x: 0, y: 1 }
+    - { id: posts, type: service, label: Post service, x: 1, y: 1 }
+    - { id: postsdb, type: sql_db, label: Posts, sub: source of truth, x: 1, y: 2.2 }
+    - { id: stream, type: event_stream, label: Post events, x: 2, y: 1 }
+    - { id: workers, type: worker, label: Fan-out workers, x: 3, y: 1 }
+    - { id: follows, type: nosql_kv, label: Followers, sub: by author, x: 3, y: 2.2 }
+    - { id: reader, type: web_client, label: Reader, x: 1, y: -0.2 }
+    - { id: feed, type: service, label: Feed service, x: 2, y: -0.2 }
+    - { id: timelines, type: cache, label: Timelines, sub: post ids per user, x: 3, y: -0.2 }
+  edges:
+    - { id: author-posts, from: author, to: posts, label: new post }
+    - { id: posts-db, from: posts, to: postsdb }
+    - { id: posts-stream, from: posts, to: stream, label: PostCreated, async: true }
+    - { id: stream-workers, from: stream, to: workers, async: true }
+    - { id: workers-follows, from: workers, to: follows, label: followers in batches }
+    - { id: workers-tl, from: workers, to: timelines, label: insert post id }
+    - { id: reader-feed, from: reader, to: feed, label: open feed }
+    - { id: feed-tl, from: feed, to: timelines, label: read 1 list }
+
+steps:
+  - title: Precompute every feed
+    kind: setup
+    body: >-
+      Opening the app shows your home feed: recent posts from everyone you follow. **Fan-out on write**
+      builds each user's feed ahead of time. When someone posts, the post id is pushed into the timeline
+      of each follower, so reading a feed is one lookup.
+    add: [author, posts, postsdb]
+    flows:
+      - { edge: author-posts, dots: 1 }
+      - { edge: posts-db, dots: 1 }
+    changes:
+      - "+ Posts stored once, as the source of truth"
+
+  - title: The write path
+    kind: technique
+    body: >-
+      The post service saves the post and emits a `PostCreated` event (via an outbox, so it is never lost).
+      **Fan-out workers** read the author's followers in batches and append the post id to each follower's
+      timeline list.
+    add: [stream, workers, follows, timelines]
+    flows:
+      - { edge: posts-stream, dots: 1 }
+      - { edge: stream-workers, dots: 1 }
+      - { edge: workers-follows, dots: 2 }
+      - { edge: workers-tl, dots: 4, speed: fast }
+    badges:
+      timelines: "timeline:u7 → [p91, p88, …]"
+    changes:
+      - "+ Event → workers → follower timelines"
+
+  - title: The read path is tiny
+    kind: technique
+    body: >-
+      The feed service reads one list of post ids for the reader, then **hydrates** them: fetches the post
+      bodies (mostly from cache), and checks they are not deleted or private. No matter how many accounts
+      you follow, opening the feed costs about the same.
+    add: [reader, feed]
+    flows:
+      - { edge: reader-feed, dots: 2 }
+      - { edge: feed-tl, dots: 2, tone: good }
+    metrics:
+      - { label: feed read, value: ~10 ms, tone: good }
+    changes:
+      - "= One list read + hydration"
+
+  - title: Writes multiply
+    kind: insight
+    body: >-
+      Every post becomes one insert **per follower**. 1,000 posts per second with 500 followers each is
+      **500,000 timeline inserts per second**, versus 1,000 if you only stored posts. You are trading
+      cheap reads for expensive, amplified writes and lots of duplicated data.
+    status: { timelines: hot }
+    badges:
+      workers: { text: "1k posts/s × 500", tone: warn }
+      timelines: { text: "500k inserts/s", tone: warn }
+    flows:
+      - { edge: stream-workers, dots: 3 }
+      - { edge: workers-tl, dots: 5, speed: fast, tone: warn }
+    changes:
+      - "# Writes = posts × followers"
+
+  - title: "Case: a celebrity posts"
+    kind: case
+    body: >-
+      An account with 5 million followers posts. One post means **5 million inserts**. The workers spend
+      minutes on it, and every ordinary user's posts queue behind it, so everyone's feeds fall behind.
+      Most of those followers will not even open the app today.
+    status: { workers: hot }
+    badges:
+      workers: { text: "5M inserts for 1 post", tone: bad }
+      reader: { text: "feed 4 min stale", tone: bad }
+    flows:
+      - { edge: workers-follows, dots: 4 }
+      - { edge: workers-tl, dots: 5, speed: fast, tone: bad }
+    changes:
+      - "! One huge fan-out delays everyone"
+      - "# Fix: isolate big fan-outs or use the hybrid pattern"
+
+  - title: Make it safe to replay
+    kind: technique
+    body: >-
+      Workers crash and events get replayed, so inserts must be **idempotent**: a unique key on
+      `(user_id, post_id)` makes a repeat harmless. Process followers in batches with **checkpoints** so a
+      restart resumes mid-list. **Cap** each timeline (say 800 ids) and rebuild it from posts and follows if
+      it is evicted.
+    status: {}
+    badges:
+      timelines: { text: "unique(user, post) · cap 800", tone: good }
+      workers: "checkpoint: follower 120,000"
+    flows:
+      - { edge: workers-follows, dots: 2 }
+      - { edge: workers-tl, dots: 3 }
+    changes:
+      - "+ Idempotent inserts, checkpoints, capped lists"
+
+  - title: Check permissions when reading
+    kind: tradeoff
+    body: >-
+      The post was pushed when it was public; since then it may have been deleted, or the author may have
+      blocked the reader. Timelines are a cache of ids, not a guarantee. Always apply **current** deletion
+      and privacy rules while hydrating, and accept some wasted work for followers who never read.
+    status: { feed: focus }
+    badges:
+      feed: { text: "filter deleted / blocked", tone: good }
+    flows:
+      - { edge: feed-tl, dots: 1 }
+      - { edge: feed-tl, dots: 1, back: true, tone: good }
+    changes:
+      - "+ Re-check visibility at read time"
+
+  - title: Recap
+    kind: recap
+    body: >-
+      Fan-out on write precomputes timelines: one cheap read per feed, paid for with posts × followers
+      writes and background lag. Make inserts idempotent, checkpoint, cap timelines, filter at read time,
+      and handle celebrities separately.
+    status: {}
+    flows:
+      - { edge: author-posts, dots: 1 }
+      - { edge: posts-stream, dots: 1 }
+      - { edge: stream-workers, dots: 1 }
+      - { edge: workers-tl, dots: 3 }
+      - { edge: reader-feed, dots: 2 }
+      - { edge: feed-tl, dots: 2, tone: good }
+    changes:
+      - "= Fast reads, heavy writes"
+
+takeaways:
+  - "**Fan-out on write**: push each post id into every follower's timeline."
+  - Reading a feed is **one list read** plus hydration.
+  - Writes = **posts × followers**; 1k posts/s × 500 = 500k inserts/s.
+  - "**Celebrities** create huge bursts; isolate them or use the hybrid pattern."
+  - Idempotent `(user, post)` inserts, checkpoints, **capped** timelines, and permission checks at read time.
+
+quiz:
+  - q: 2,000 posts/s with an average of 300 followers. How many timeline inserts per second?
+    options: ["2,000", "300", "600,000", "6,000,000"]
+    answer: 2
+    why: 2,000 × 300 = 600,000 inserts per second.
+  - q: Why is fan-out on write bad for celebrity accounts?
+    options:
+      - Their posts are larger
+      - One post creates millions of inserts and delays other users' fan-out
+      - Celebrities post too rarely
+      - Their followers read more
+    answer: 1
+    why: The work is proportional to follower count, so one post can monopolise the workers.
+  - q: A fan-out worker crashes and its event is replayed. What prevents duplicate feed entries?
+    options:
+      - Nothing
+      - A unique constraint on (user_id, post_id) in the timeline store
+      - A longer timeout
+      - Deleting the timeline
+    answer: 1
+    why: Idempotent inserts make the replay harmless.
+  - q: A post was deleted after it was pushed to timelines. What should the feed service do?
+    options:
+      - Show it anyway
+      - Filter it out while hydrating, using current state
+      - Rebuild every timeline immediately
+      - Ignore deletes
+    answer: 1
+    why: Timelines store ids; visibility must be checked against the source of truth when reading.
+
+interview:
+  ask:
+    - How many daily active users, posts per second and average followers?
+    - What is the largest follower count?
+    - How fresh must feeds be?
+  say:
+    - "Normal posts fan out on write: workers push post ids into Redis timelines capped at 800, so a feed read is one list fetch."
+    - "That's 1,000 posts/s × 500 followers, about 500k inserts/s, spread across workers by follower batches."
+    - "Celebrities above 100k followers are not fanned out; their posts are merged at read time."
+  followUps:
+    - q: What happens when someone follows a new account?
+      a: Backfill a few recent posts from that author into the follower's timeline (bounded), and new posts arrive through normal fan-out.
+    - q: How do you handle unfollow?
+      a: Stop future fan-out immediately and filter that author at read time; optionally remove existing entries lazily.
+    - q: Where do timelines live?
+      a: In a fast store such as Redis lists or a wide-column table keyed by user, capped in length, with the posts table as the source to rebuild from.
+  redFlags:
+    - Fan-out on write for every account, including celebrities.
+    - Non-idempotent timeline inserts.
+    - Trusting precomputed timelines for privacy.
+  numbers:
+    - Timeline inserts per second = posts per second × average followers.

@@ -1,0 +1,238 @@
+title: Choosing a database
+hook: Pick the store from how the data is read and written, not from what is fashionable.
+minutes: 9
+learn:
+  - Why a relational database is the safe default
+  - When key-value, document, wide-column and graph stores fit
+  - Why analytics belongs in a warehouse
+  - What you give up with NoSQL
+  - The cost of running many kinds of database
+
+diagram:
+  nodes:
+    - { id: app, type: service, label: Marketplace API, x: 1, y: 1.5 }
+    - { id: sql, type: sql_db, label: Postgres, sub: orders · payments, x: 2, y: 0 }
+    - { id: kv, type: nosql_kv, label: Key-value store, sub: carts · sessions, x: 2, y: 1 }
+    - { id: doc, type: nosql_document, label: Document store, sub: product catalogue, x: 2, y: 2 }
+    - { id: wide, type: wide_column, label: Wide-column, sub: chat messages, x: 2, y: 3 }
+    - { id: graph, type: graph_db, label: Graph DB, sub: who follows whom, x: 0, y: 0.5 }
+    - { id: wh, type: data_warehouse, label: Warehouse, sub: analytics, x: 0, y: 2.5 }
+  edges:
+    - { id: app-sql, from: app, to: sql, label: transactions }
+    - { id: app-kv, from: app, to: kv, label: get by key }
+    - { id: app-doc, from: app, to: doc }
+    - { id: app-wide, from: app, to: wide }
+    - { id: app-graph, from: app, to: graph, label: 2-hop query }
+    - { id: sql-wh, from: sql, to: wh, label: nightly / CDC, async: true, manual: true }
+
+steps:
+  - title: Start from the access patterns
+    kind: setup
+    body: >-
+      A marketplace stores orders, payments, stock, shopping carts, a product catalogue, buyer and
+      seller chat, and "people you may know". Before naming a database, list for each kind of data
+      **how it is read and written**: by key or by query, how often, how big, and what must never
+      be wrong.
+    add: [app, sql]
+    flows:
+      - { edge: app-sql, dots: 2 }
+    changes:
+      - "# Write down queries per data type first"
+    tip: The classic mistake is choosing by fashion instead of by access pattern.
+
+  - title: Relational is the safe default
+    kind: technique
+    body: >-
+      Orders, payments and stock need **transactions** (all or nothing), **constraints** (no
+      negative stock, unique emails) and **joins** for ad-hoc questions. A relational database
+      such as Postgres gives you all three, and with indexes, replicas and caching it scales much
+      further than most products ever need.
+    badges:
+      sql: { text: "ACID · joins · constraints", tone: good }
+    flows:
+      - { edge: app-sql, dots: 3 }
+    changes:
+      - "+ Postgres for money and stock"
+      - "= Correctness enforced by the database"
+
+  - title: Carts and sessions are just keys
+    kind: technique
+    body: >-
+      A cart is always read and written whole, by `cart:{userId}`, millions of times a day, and can
+      expire. A **key-value store** (Redis, DynamoDB) does exactly that at huge scale with
+      single-digit millisecond latency. The catch: you can only ask by key, so you design the keys
+      around the questions you will ask.
+    add: [kv]
+    badges:
+      kv: { text: "cart:u42 → {…} · TTL 7 d", tone: good }
+    flows:
+      - { edge: app-kv, dots: 4, speed: fast }
+    changes:
+      - "+ Key-value store for carts and sessions"
+      - "# Access by key only"
+
+  - title: A catalogue of odd shapes
+    kind: technique
+    body: >-
+      Shoes have sizes and colours, laptops have RAM and screen size, books have authors. Forcing
+      them into one table means hundreds of mostly empty columns. A **document store** (MongoDB)
+      keeps each product as one flexible JSON document that is read as a whole.
+    add: [doc]
+    badges:
+      doc: "{ type: shoe, sizes: [7, 8, 9] }"
+    flows:
+      - { edge: app-doc, dots: 3 }
+    changes:
+      - "+ Document store for the catalogue"
+      - "# Flexible fields; read the whole record"
+
+  - title: Chat writes all day long
+    kind: technique
+    body: >-
+      Chat produces a firehose of small writes, and the only query is "messages in this
+      conversation, newest first". A **wide-column** store (Cassandra, ScyllaDB) partitions by
+      `conversation_id` and keeps rows sorted by time inside each partition, so writes spread across
+      the cluster and that query is one fast slice.
+    add: [wide]
+    badges:
+      wide: { text: "partition = conversation · sort = time", tone: good }
+    flows:
+      - { edge: app-wide, dots: 5, speed: fast }
+    changes:
+      - "+ Wide-column store for messages"
+      - "! Queries must use the partition key"
+
+  - title: Friends of friends
+    kind: technique
+    body: >-
+      "People you may know" walks relationships: your follows, then their follows. In SQL that is a
+      chain of self-joins that gets slow at two or three hops. A **graph database** stores the links
+      directly and is built for multi-hop traversals.
+    add: [graph]
+    badges:
+      graph: "you → follows → follows"
+    flows:
+      - { edge: app-graph, dots: 2 }
+    changes:
+      - "+ Graph store for relationship queries"
+
+  - title: Keep analytics off the production database
+    kind: technique
+    body: >-
+      "Revenue by category for the last two years" scans millions of rows. Running it on the live
+      Postgres slows checkouts down. Copy data into a **warehouse** (BigQuery, Snowflake, Redshift),
+      which stores columns separately and is built for huge scans, fed nightly or by change data
+      capture.
+    add: [wh, sql-wh]
+    flows:
+      - { edge: app-sql, dots: 2 }
+      - { edge: sql-wh, dots: 2, speed: slow }
+    badges:
+      wh: { text: columnar scans, tone: good }
+    changes:
+      - "+ Warehouse fed from Postgres"
+      - "= Heavy reports never touch checkout"
+
+  - title: What NoSQL takes away
+    kind: tradeoff
+    body: >-
+      NoSQL stores scale writes by partitioning, and you pay for it: **no joins**, limited or no
+      multi-item transactions, and data **denormalised** per query, so one change may update several
+      copies. Relational databases give you all of that, but splitting them across machines
+      (sharding) is real work you do yourself.
+    status: { kv: focus, wide: focus }
+    flows:
+      - { edge: app-kv, dots: 2 }
+      - { edge: app-wide, dots: 2 }
+    changes:
+      - "! NoSQL: design per query, few transactions"
+      - "! SQL: sharding is manual"
+
+  - title: "Case: seven databases, one team"
+    kind: case
+    body: >-
+      Every new store is something to run, back up, monitor, secure and keep in sync. A small team
+      with seven databases spends its time on operations. Start with Postgres (plus a cache), and
+      add a specialised store only when a measured access pattern clearly needs it.
+    status: { sql: focus }
+    badges:
+      app: { text: 7 stores to operate, tone: warn }
+    flows:
+      - { edge: app-sql, dots: 3 }
+      - { edge: app-kv, dots: 2 }
+    changes:
+      - "# Each store = backups, upgrades, on-call, sync"
+      - "= Add stores when the numbers demand it"
+
+  - title: Recap
+    kind: recap
+    body: >-
+      Choose per access pattern: relational for transactions and constraints, key-value for lookups
+      by key, documents for flexible records, wide-column for heavy partitioned writes, graphs for
+      relationships, and a warehouse for analytics. Default to fewer stores.
+    status: {}
+    flows:
+      - { edge: app-sql, dots: 2 }
+      - { edge: app-kv, dots: 2 }
+      - { edge: app-doc, dots: 1 }
+      - { edge: app-wide, dots: 2 }
+      - { edge: app-graph, dots: 1 }
+    changes:
+      - "= Right store per access pattern"
+
+takeaways:
+  - "Decide by **access pattern**: how data is read, written and how correct it must be."
+  - "**Relational**: transactions, constraints, joins; the default for money and stock."
+  - "**Key-value** for by-key lookups; **document** for flexible records; **wide-column** for partitioned write-heavy data."
+  - "**Graph** for multi-hop relationships; **warehouse** for analytics, off the production DB."
+  - NoSQL drops joins and most transactions; every extra store adds operational cost.
+
+quiz:
+  - q: Which store fits account balances that must never go negative?
+    options: [Key-value store, Relational database with transactions, Document store, Search index]
+    answer: 1
+    why: Balances need atomic transactions and constraints, which relational databases enforce.
+  - q: You store chat messages and always read "latest messages in conversation X". Which design fits a wide-column store?
+    options:
+      - Partition by message_id
+      - Partition by conversation_id, sorted by time
+      - Partition by timestamp
+      - One partition for all messages
+    answer: 1
+    why: Partitioning by conversation keeps each conversation together and sorted, so the read is one slice while writes spread across conversations.
+  - q: A weekly revenue report slows down checkout. What should you do?
+    options:
+      - Add an index
+      - Run the report in a data warehouse fed from the database
+      - Cache the report
+      - Move orders to NoSQL
+    answer: 1
+    why: Large analytical scans belong in a warehouse, away from the transactional workload.
+  - q: What do you usually give up when moving from SQL to a key-value store?
+    options: [Speed, Joins and multi-row transactions, Durability, Horizontal scaling]
+    answer: 1
+    why: Key-value stores scale by key, so cross-key joins and transactions are limited or missing.
+
+interview:
+  ask:
+    - What are the main queries for each kind of data?
+    - Which data must be strictly correct (money, stock, unique names)?
+    - What are the read and write rates, and how much data?
+    - Is there analytics or reporting on top?
+  say:
+    - "Orders and payments stay in Postgres because they need transactions; carts go in Redis keyed by user."
+    - "Messages go in Cassandra partitioned by conversation_id and clustered by time, since that's the only read pattern."
+    - "Reporting runs on a warehouse fed by CDC, never on the primary."
+  followUps:
+    - q: Why not use NoSQL for everything since it scales?
+      a: Most data fits comfortably in a relational database, which gives transactions and flexible queries for free. NoSQL makes you design every query in advance and handle consistency yourself; use it where the scale or shape demands it.
+    - q: How would you scale Postgres before switching?
+      a: Indexes and query fixes, a cache for hot reads, read replicas, partitioning large tables, and finally sharding by a key such as user_id or tenant_id.
+    - q: How do you keep several stores consistent?
+      a: Pick one source of truth per entity and feed the others from it with change data capture or an outbox, accepting that derived stores lag slightly.
+  redFlags:
+    - Choosing MongoDB or Cassandra without naming the access pattern.
+    - Putting money in a store without transactions.
+    - Running analytics on the production primary.
+  numbers:
+    - A single Postgres node comfortably handles thousands of transactions per second and terabytes of data.

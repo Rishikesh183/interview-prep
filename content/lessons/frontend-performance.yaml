@@ -1,0 +1,204 @@
+title: Frontend performance
+hook: Users feel load time, input lag and jumping layouts. Measure those, then ship less and render less.
+minutes: 9
+learn:
+  - Core Web Vitals and measuring in the field
+  - Splitting code by route
+  - Virtualising huge lists, and bounding memory
+  - Moving heavy work off the main thread
+  - Images that load fast and do not shift the page
+
+diagram:
+  nodes:
+    - { id: router, type: router, label: Route chunks, sub: split by page, x: 0, y: -0.2 }
+    - { id: grid, type: ui_component, label: Orders grid, sub: "100,000 rows", x: 0, y: 1 }
+    - { id: cache, type: query_cache, label: Row cache, sub: windowed pages, x: 1, y: 1 }
+    - { id: api, type: api_client, label: API client, x: 2, y: 1 }
+    - { id: worker, type: web_worker, label: Web worker, sub: sort · filter, x: 1, y: 2.2 }
+    - { id: cdn, type: cdn, label: Image CDN, sub: sized variants, x: 2, y: -0.2 }
+  edges:
+    - { id: grid-router, from: grid, to: router, label: lazy import }
+    - { id: grid-cache, from: grid, to: cache, label: visible window }
+    - { id: cache-api, from: cache, to: api, label: page fetch }
+    - { id: grid-worker, from: grid, to: worker, label: postMessage, async: true }
+    - { id: grid-cdn, from: grid, to: cdn, label: srcset }
+
+steps:
+  - title: The slow dashboard
+    kind: setup
+    body: >-
+      An admin dashboard shows 100,000 orders. It ships 2.5 MB of JavaScript, renders every row, sorts in
+      the click handler, and its images push the table down as they load. Users call it "laggy".
+    add: [grid, cache, api]
+    status: { grid: hot }
+    badges:
+      grid: { text: "100k DOM rows · 2.5 MB JS", tone: bad }
+    metrics:
+      - { label: LCP, value: 5.8 s, tone: bad }
+      - { label: INP, value: 900 ms, tone: bad }
+      - { label: CLS, value: "0.31", tone: bad }
+    flows:
+      - { edge: grid-cache, dots: 4, tone: warn }
+      - { edge: cache-api, dots: 4 }
+    changes:
+      - "! Too much code, too much DOM, work on the main thread"
+
+  - title: Measure what users feel
+    kind: technique
+    body: >-
+      **Core Web Vitals** capture it: **LCP** (when the main content appears, aim under 2.5 s), **INP** (how
+      quickly the page responds to input, under 200 ms) and **CLS** (how much the layout jumps, under 0.1).
+      Collect them from real users (field data), and use lab profiles to explain individual problems. A
+      target written in a doc is not a measurement.
+    badges:
+      grid: "LCP · INP · CLS from real users"
+    flows:
+      - { edge: grid-cache, dots: 2 }
+    changes:
+      - "+ Field metrics + lab profiling"
+
+  - title: Ship less JavaScript
+    kind: technique
+    body: >-
+      Most of the 2.5 MB is for pages the user is not on. **Split code by route** and lazy-load heavy
+      components such as charts and editors when they are needed. The first page downloads, parses and runs
+      a fraction of the code.
+    add: [router]
+    status: {}
+    badges:
+      router: { text: "initial JS 2.5 MB → 380 KB", tone: good }
+    flows:
+      - { edge: grid-router, dots: 2 }
+    metrics:
+      - { label: LCP, value: 2.1 s, tone: good }
+    changes:
+      - "+ Route-based code splitting"
+
+  - title: Render only what is visible
+    kind: technique
+    body: >-
+      The screen shows about 40 rows, so mount about 40 (plus a small buffer) and swap them as the user
+      scrolls: **virtualisation**. Fetch data in windowed pages and keep a **bounded** row cache, because
+      100,000 cached rows still cost memory even if they are not in the DOM. Keep keyboard focus and
+      screen-reader row positions correct as rows are recycled.
+    badges:
+      grid: { text: "~50 mounted rows", tone: good }
+      cache: { text: "keep 10 pages, evict LRU", tone: good }
+    flows:
+      - { edge: grid-cache, dots: 2, tone: good }
+      - { edge: cache-api, dots: 1 }
+    changes:
+      - "+ Virtualised rows, windowed fetching"
+      - "+ Bounded cache"
+
+  - title: Keep the main thread free
+    kind: technique
+    body: >-
+      Sorting 100,000 rows in a click handler blocks the main thread for 700 ms, so the click feels dead.
+      Any task over 50 ms delays input. Move heavy work (sorting, filtering, parsing big responses) into a
+      **web worker**, or split it into small chunks, and show progress meanwhile.
+    add: [worker]
+    badges:
+      worker: { text: "sort 100k rows off-thread", tone: good }
+    flows:
+      - { edge: grid-worker, dots: 2 }
+      - { edge: grid-worker, dots: 1, back: true, tone: good }
+    metrics:
+      - { label: INP, value: 120 ms, tone: good }
+    changes:
+      - "+ Web worker for heavy computation"
+
+  - title: Images that behave
+    kind: technique
+    body: >-
+      Serve images in the size the screen needs (`srcset` from an image CDN, modern formats), **reserve
+      their space** with width and height or aspect-ratio so the layout does not jump, and lazy-load those
+      below the fold, but not the main hero image.
+    add: [cdn]
+    badges:
+      cdn: { text: "avif · 3 widths", tone: good }
+    flows:
+      - { edge: grid-cdn, dots: 2, tone: good }
+    metrics:
+      - { label: CLS, value: "0.02", tone: good }
+    changes:
+      - "+ Sized, reserved, lazily loaded images"
+
+  - title: Each fix has a cost
+    kind: tradeoff
+    body: >-
+      Virtualisation breaks the browser's find-in-page and needs care with variable row heights and focus.
+      Workers add messaging and copying overhead. Memoisation only helps expensive, repeated work with stable
+      inputs. If plain **pagination** meets the need, it is simpler than any of them.
+    flows:
+      - { edge: grid-cache, dots: 1 }
+      - { edge: grid-worker, dots: 1 }
+    changes:
+      - "# Prefer the simplest fix that meets the target"
+
+  - title: Recap
+    kind: recap
+    body: >-
+      Measure Core Web Vitals from real users. Ship less code by splitting routes, render only visible rows
+      with a bounded cache, move heavy work off the main thread, and size and reserve images. Pick the
+      simplest technique that hits the target.
+    flows:
+      - { edge: grid-router, dots: 1 }
+      - { edge: grid-cache, dots: 2, tone: good }
+      - { edge: cache-api, dots: 1 }
+      - { edge: grid-worker, dots: 1 }
+      - { edge: grid-cdn, dots: 1, tone: good }
+    metrics:
+      - { label: LCP, value: 1.9 s, tone: good }
+      - { label: INP, value: 120 ms, tone: good }
+      - { label: CLS, value: "0.02", tone: good }
+    changes:
+      - "= Fast load, snappy input, stable layout"
+
+takeaways:
+  - "Measure **LCP < 2.5 s**, **INP < 200 ms**, **CLS < 0.1** from real users."
+  - "**Code-split** by route; lazy-load heavy components."
+  - "**Virtualise** long lists and **bound** cached data."
+  - Tasks over **50 ms** block input; move heavy work to a **web worker**.
+  - Size images, **reserve space**, and lazy-load below the fold.
+
+quiz:
+  - q: Clicking a column header freezes the page for half a second. What is the best fix?
+    options:
+      - Add a loading spinner
+      - Sort in a web worker (or in chunks) so the main thread stays free
+      - Use a bigger server
+      - Cache the page
+    answer: 1
+    why: The work blocks the main thread; moving it off-thread keeps input responsive.
+  - q: Which metric captures the page jumping as images load?
+    options: [LCP, INP, CLS, TTFB]
+    answer: 2
+    why: Cumulative Layout Shift measures unexpected movement; reserving image space fixes it.
+  - q: A list of 50,000 items is slow to scroll. What helps most?
+    options: [Memoising each row, Virtualising the list to mount only visible rows, A CDN, Gzip]
+    answer: 1
+    why: Rendering only what is on screen keeps the DOM small regardless of list length.
+
+interview:
+  ask:
+    - How big is the data on screen and in total?
+    - Which devices and networks do users have?
+    - What are the current Core Web Vitals from real users?
+  say:
+    - "The grid virtualises rows, fetching 500-row windows and keeping at most 10 in memory."
+    - "Sorting and filtering run in a web worker so INP stays under 200 ms."
+    - "Routes are code-split, and images come from a CDN with srcset and reserved dimensions."
+  followUps:
+    - q: How do you keep a virtualised grid accessible?
+      a: Expose total row count and each row's index with ARIA attributes, keep the focused row mounted (or move focus deliberately), and support keyboard navigation that scrolls the window.
+    - q: How do you find what slows the main thread?
+      a: Record a performance profile, look for long tasks over 50 ms, and attribute them to scripts or components; field INP data tells you which interactions matter most.
+    - q: When is pagination better than infinite scroll?
+      a: When users need to find their place again, share a position, or reach the footer. It is also far simpler to make accessible.
+  redFlags:
+    - Rendering every row of a huge list.
+    - Optimising without field measurements.
+    - Heavy synchronous work in event handlers.
+  numbers:
+    - "Good thresholds: LCP ≤ 2.5 s, INP ≤ 200 ms, CLS ≤ 0.1; long task > 50 ms."

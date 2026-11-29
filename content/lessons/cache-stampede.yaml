@@ -1,0 +1,263 @@
+title: Cache stampedes
+hook: One popular key expires and a thousand requests rush the database at once. Make them wait in line.
+minutes: 9
+learn:
+  - How a single expired hot key floods the origin
+  - Single-flight per process versus a shared lease
+  - Serving stale data while one request refreshes
+  - Jittered TTLs and early refresh
+  - What happens when the refresher crashes
+
+diagram:
+  nodes:
+    - { id: users, type: web_client, label: Users, sub: 10k req/s on one key, x: 0, y: 1 }
+    - { id: a, type: service, label: App instance A, x: 1, y: 0.4 }
+    - { id: b, type: service, label: App instance B, x: 1, y: 1.6 }
+    - { id: cache, type: cache, label: Redis, sub: "home:trending", x: 2, y: 0 }
+    - { id: db, type: sql_db, label: Database, sub: 100 ms query, x: 2, y: 2 }
+  edges:
+    - { id: u-a, from: users, to: a }
+    - { id: u-b, from: users, to: b }
+    - { id: a-c, from: a, to: cache }
+    - { id: b-c, from: b, to: cache }
+    - { id: a-db, from: a, to: db, label: on a miss }
+    - { id: b-db, from: b, to: db, label: on a miss }
+
+steps:
+  - title: One hot key, served from memory
+    kind: setup
+    body: >-
+      The home page shows "trending now", computed by a 100 ms database query and cached in
+      Redis for 60 seconds. Ten thousand requests a second read that one key. While it is cached,
+      every read is a 1 ms hit and the database is idle.
+    add: [users, a, b, cache, db]
+    badges:
+      cache: { text: hit · TTL 42 s left, tone: good }
+    flows:
+      - { edge: u-a, dots: 3, speed: fast }
+      - { edge: u-b, dots: 3, speed: fast }
+      - { edge: a-c, dots: 3, speed: fast, tone: good }
+      - { edge: b-c, dots: 3, speed: fast, tone: good }
+    metrics:
+      - { label: DB queries, value: ~0/s, tone: good }
+    changes:
+      - "+ One hot key read 10k times a second"
+
+  - title: The key expires
+    kind: problem
+    body: >-
+      At 12:00:00 the TTL runs out. Every request now misses, and each one runs the 100 ms query
+      itself. In the 100 ms before the first answer comes back, about **1,000 requests** (10k/s ×
+      0.1 s) pile onto the database with the same query. That is a **cache stampede**.
+    status: { db: hot }
+    badges:
+      cache: { text: expired, tone: bad }
+      db: { text: "1,000 identical queries", tone: bad }
+    flows:
+      - { edge: a-c, dots: 2, tone: warn }
+      - { edge: b-c, dots: 2, tone: warn }
+      - { edge: a-db, dots: 5, speed: fast, tone: bad }
+      - { edge: b-db, dots: 5, speed: fast, tone: bad }
+    metrics:
+      - { label: DB queries, value: "1,000 in 0.1 s", tone: bad }
+    changes:
+      - "! Every miss recomputes the same value"
+      - "# requests in the window ≈ rate × refresh time"
+    tip: The danger is not the hit path. It is how many callers can reach the miss path at once.
+
+  - title: Why it spirals
+    kind: insight
+    body: >-
+      A thousand copies of a heavy query make the database slow, so each query takes longer than
+      100 ms, so the window grows and even more requests pile in. Unrelated queries slow down too.
+      A stampede can turn a 60 second TTL into a site-wide outage.
+    status: { db: hot, a: hot, b: hot }
+    badges:
+      db: { text: "query 100 ms → 3 s", tone: bad }
+    flows:
+      - { edge: a-db, dots: 5, speed: slow, tone: bad }
+      - { edge: b-db, dots: 5, speed: slow, tone: bad }
+    metrics:
+      - { label: p99, value: 8 s, tone: bad }
+    changes:
+      - "! Slower DB → longer window → more misses"
+
+  - title: "Single-flight: one refresh per instance"
+    kind: technique
+    body: >-
+      Inside each app instance, the first request that misses starts the refresh and registers it.
+      Others that miss the same key **wait for that one result** instead of querying. Now each
+      instance sends one query, not hundreds. With 2 instances that is 2 queries; with 200 it is
+      still 200, which may or may not fit your database's budget.
+    status: {}
+    badges:
+      a: { text: "1 refresh · 499 waiting", tone: good }
+      b: { text: "1 refresh · 499 waiting", tone: good }
+      db: { text: 2 queries, tone: good }
+    flows:
+      - { edge: a-db, dots: 1 }
+      - { edge: b-db, dots: 1 }
+    changes:
+      - "+ Per-key single-flight in each process"
+      - "= DB load: one query per instance"
+
+  - title: A shared lease across instances
+    kind: technique
+    body: >-
+      To get down to one refresh in total, the first instance takes a short **lease** in Redis
+      (set `lock:trending` only if it does not exist, with a 3 s expiry and a unique owner token).
+      Whoever holds it refreshes; everyone else waits briefly or uses a stale copy. The expiry
+      means a crashed holder cannot block the key forever.
+    badges:
+      cache: { text: "lease → instance A (3 s)", tone: good }
+      b: waits or serves stale
+      db: { text: 1 query, tone: good }
+    flows:
+      - { edge: a-c, dots: 1 }
+      - { edge: b-c, dots: 1 }
+      - { edge: a-db, dots: 1 }
+    changes:
+      - "+ Distributed lease with owner token and expiry"
+      - "= One refresh for the whole fleet"
+
+  - title: Serve stale while refreshing
+    kind: technique
+    body: >-
+      Waiting adds latency. Often a slightly old value is fine: keep two times per entry, a **soft
+      TTL** (time to refresh) and a **hard TTL** (time it becomes unusable). Between them, callers
+      get the stale value instantly while one background refresh runs. Users never see a miss.
+    badges:
+      cache: { text: "stale 3 s · refreshing", tone: warn }
+    flows:
+      - { edge: u-a, dots: 3, speed: fast }
+      - { edge: u-b, dots: 3, speed: fast }
+      - { edge: a-c, dots: 3, speed: fast, tone: good }
+      - { edge: b-c, dots: 3, speed: fast, tone: good }
+      - { edge: a-db, dots: 1, speed: slow }
+    metrics:
+      - { label: p99, value: 4 ms, tone: good }
+    changes:
+      - "+ Soft TTL 60 s, hard TTL 5 min"
+      - "= Callers never wait for the refresh"
+    tip: Whether stale is acceptable is a product decision. Prices shown at checkout or access rights may need a fresh read.
+
+  - title: Do not let keys expire together
+    kind: technique
+    body: >-
+      If a deploy warms 50,000 keys at once with the same 1 hour TTL, they all expire at once an
+      hour later. Add random **jitter** (say ±10%) to TTLs so expiries spread out. For one very hot
+      key, jitter is not enough; **refresh it early**, before it expires, so it never goes cold.
+    badges:
+      cache: "TTL 60 s ± 6 s"
+    flows:
+      - { edge: a-c, dots: 2, tone: good }
+      - { edge: b-c, dots: 2, tone: good }
+    changes:
+      - "+ Jittered TTLs across many keys"
+      - "+ Early refresh for the hottest keys"
+
+  - title: "Case: the lease holder crashes"
+    kind: case
+    body: >-
+      Instance A takes the lease and then pauses for 5 s (a long garbage collection). The lease
+      expires and B takes over. When A wakes up it must not delete B's lease or overwrite B's newer
+      value. Release the lease only if your **owner token** still matches, and write the value
+      only if it is newer (a version number).
+    status: { a: down }
+    badges:
+      a: { text: paused 5 s, tone: bad }
+      cache: { text: "lease → B (token 2)", tone: good }
+    flows:
+      - { edge: b-c, dots: 1 }
+      - { edge: b-db, dots: 1 }
+    changes:
+      - "! A stale holder can clobber a newer lease"
+      - "+ Release and write only with a matching token or newer version"
+
+  - title: Keys that do not exist
+    kind: tradeoff
+    body: >-
+      Requests for an id that is not in the database (a deleted product, or someone probing ids)
+      always miss, so they always hit the database. Cache the "not found" answer briefly (**negative
+      caching**), and cap how many concurrent queries can reach the origin so the miss path stays
+      within budget.
+    status: {}
+    badges:
+      cache: "product:999 → NOT_FOUND (30 s)"
+    flows:
+      - { edge: a-c, dots: 2, tone: good }
+      - { edge: b-c, dots: 2, tone: good }
+    changes:
+      - "+ Short-lived negative cache entries"
+      - "+ Concurrency cap on origin queries"
+
+  - title: Recap
+    kind: recap
+    body: >-
+      A stampede is many simultaneous misses for one key. Coalesce them (single-flight per process,
+      or a shared lease), serve stale while refreshing when the product allows it, spread expiries
+      with jitter and refresh hot keys early. Make sure the database survives a cold cache anyway.
+    badges:
+      cache: { text: hot and fresh, tone: good }
+    flows:
+      - { edge: u-a, dots: 3, speed: fast }
+      - { edge: u-b, dots: 3, speed: fast }
+      - { edge: a-c, dots: 3, speed: fast, tone: good }
+      - { edge: b-c, dots: 3, speed: fast, tone: good }
+      - { edge: a-db, dots: 1, speed: slow }
+    changes:
+      - "= One refresh, no waiting, no pile-up"
+
+takeaways:
+  - "A **stampede** is many concurrent misses for one key; the window ≈ request rate × refresh time."
+  - "**Single-flight** gives one refresh per process; a **lease** gives one per fleet."
+  - "**Soft/hard TTLs** let callers use stale data while one request refreshes."
+  - "**Jitter** spreads expiries; **early refresh** keeps the hottest keys warm."
+  - Leases need an **expiry and owner token**; cache "not found" briefly.
+
+quiz:
+  - q: A key is read 5,000 times a second and takes 200 ms to rebuild. Roughly how many requests can miss before the first rebuild finishes?
+    options: ["25", "250", "1,000", "5,000"]
+    answer: 2
+    why: 5,000 per second × 0.2 s ≈ 1,000 requests arrive while the first rebuild is running.
+  - q: You add single-flight inside each of 300 app instances. How many database queries can one expiry still cause?
+    options: ["1", "Up to 300", "Up to 3,000", "0"]
+    answer: 1
+    why: Single-flight coalesces within a process, so each instance may still send one query. A shared lease is needed to get to one.
+  - q: Why does a distributed lease need an expiry?
+    options:
+      - To save memory
+      - So a crashed or paused holder cannot block refreshes forever
+      - Because Redis requires it
+      - To make reads faster
+    answer: 1
+    why: Without an expiry, a holder that dies keeps the lease and nobody refreshes the key again.
+  - q: 50,000 keys were cached at the same moment with a 1 hour TTL. What should you add?
+    options: [A longer TTL, Random jitter on each TTL, A bigger cache, More replicas]
+    answer: 1
+    why: Jitter spreads the expiry times so the keys do not all go cold in the same second.
+
+interview:
+  ask:
+    - How hot is the hottest key, and how long does it take to rebuild?
+    - Can users see slightly stale data here? For how long?
+    - How many app instances are there?
+    - What load can the database take on a cold cache?
+  say:
+    - "At 10k reads/s and a 100 ms rebuild, an expiry lets about a thousand requests through, so I'll coalesce refreshes."
+    - "Hot keys get a soft TTL: we serve the stale value while one request refreshes in the background."
+    - "TTLs are jittered by about 10% so warmed keys don't expire together."
+  followUps:
+    - q: What if the lease holder crashes?
+      a: The lease expires on its own after a few seconds and another instance takes it. Waiters have a deadline, after which they serve stale or a controlled error, never hang forever.
+    - q: Can stale data always be served?
+      a: Only within what the product allows. Trending lists can be minutes old; prices at checkout, permissions and expiring links usually need a fresh read.
+    - q: Process-local single-flight or a shared lease?
+      a: Local single-flight is simple and has no new failure modes, giving one query per instance. If instances × rebuild cost exceeds the database budget, add a shared lease and accept its complexity.
+  redFlags:
+    - Assuming a high hit ratio means the database is safe.
+    - A lock with no expiry, or released without checking the owner.
+    - Serving stale data for things that must be correct right now.
+  numbers:
+    - Requests in the miss window ≈ requests per second × rebuild time.
+    - TTL jitter of 5–20% is common.

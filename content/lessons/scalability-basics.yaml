@@ -1,0 +1,277 @@
+title: Scalability basics
+hook: Grow from one box to millions of users, and know which piece breaks next.
+minutes: 9
+learn:
+  - Scaling up versus scaling out
+  - Why stateless app servers are the easy part
+  - How caches, replicas and queues take load off the database
+  - What breaks first when traffic grows 10×
+  - Why you design for 10×, not 1000×
+
+diagram:
+  nodes:
+    - { id: users, type: web_client, label: Users, x: 0, y: 1 }
+    - { id: lb, type: load_balancer, label: Load balancer, x: 1, y: 1 }
+    - { id: app, type: service, label: App servers, sub: stateless, x: 2, y: 1 }
+    - { id: cache, type: cache, label: Cache, sub: hot reads, x: 3, y: 0 }
+    - { id: db, type: sql_db, label: Primary DB, sub: all writes, x: 3, y: 1 }
+    - { id: replica, type: sql_db, label: Read replica, x: 3, y: 2 }
+    - { id: queue, type: message_queue, label: Job queue, x: 2, y: 2.2 }
+    - { id: worker, type: worker, label: Workers, sub: emails · thumbnails, x: 1, y: 2.2 }
+  edges:
+    - { id: direct, from: users, to: app, label: HTTPS, manual: true }
+    - { id: u-lb, from: users, to: lb, label: HTTPS }
+    - { id: lb-app, from: lb, to: app }
+    - { id: app-db, from: app, to: db, label: writes }
+    - { id: app-cache, from: app, to: cache, label: hot reads }
+    - { id: app-rep, from: app, to: replica, label: reads }
+    - { id: db-rep, from: db, to: replica, label: replication, async: true }
+    - { id: app-q, from: app, to: queue, label: enqueue, async: true }
+    - { id: q-w, from: queue, to: worker, async: true }
+
+steps:
+  - title: It starts with one box
+    kind: setup
+    body: >-
+      A new app runs on one server with one database. That is the right call on day one: it is
+      cheap, easy to debug, and handles a few thousand users without any cleverness.
+    add: [users, app, db, direct]
+    badges: { app: 1 server }
+    flows:
+      - { edge: direct, dots: 2 }
+      - { edge: app-db, dots: 1 }
+    metrics:
+      - { label: users, value: 5k }
+      - { label: peak, value: 50 req/s, tone: good }
+    changes:
+      - "+ One app server, one database"
+
+  - title: Scale up first
+    kind: technique
+    body: >-
+      Traffic grows. The quickest fix is **vertical scaling**: move to a bigger machine with more
+      cores and memory. No code changes, no new failure modes. But there is always a largest
+      machine, prices climb steeply near the top, and it is still a single point of failure.
+    badges:
+      app: { text: "8 → 64 cores", tone: good }
+    flows:
+      - { edge: direct, dots: 3 }
+      - { edge: app-db, dots: 2 }
+    metrics:
+      - { label: peak, value: 800 req/s }
+    changes:
+      - "~ Bigger machine"
+      - "! Still one box: a ceiling and a single point of failure"
+    tip: Scaling up is a fine first move. Just know where its ceiling is.
+
+  - title: Scale out behind a load balancer
+    kind: technique
+    body: >-
+      **Horizontal scaling** runs many copies of the app behind a load balancer. It only works if
+      the servers are **stateless**: no sessions or uploads kept in local memory or disk. Then any
+      server can take any request, and you add or remove servers as load changes.
+    remove: [direct]
+    add: [lb]
+    badges:
+      app: { text: "stateless · ×6", tone: good }
+    flows:
+      - { edge: u-lb, dots: 4, speed: fast }
+      - { edge: lb-app, dots: 4, speed: fast }
+      - { edge: app-db, dots: 3 }
+    metrics:
+      - { label: peak, value: 5k req/s }
+    changes:
+      - "+ Load balancer"
+      - "~ App tier: 1 → 6 stateless servers"
+      - "# Sessions live in a shared store, not on a server"
+    tip: Stateless servers make the app tier the easy part to scale.
+
+  - title: The state moved, it did not vanish
+    kind: insight
+    body: >-
+      Six app servers now hammer one database. The state you took out of the app tier landed in
+      the **data tier**, and that is where scaling gets hard. Find out whether the pressure is
+      reads or writes, because the fixes are different.
+    status: { db: hot }
+    badges:
+      db: { text: "CPU 90% · 95% reads", tone: bad }
+    flows:
+      - { edge: u-lb, dots: 4, speed: fast }
+      - { edge: lb-app, dots: 4, speed: fast }
+      - { edge: app-db, dots: 5, speed: fast, tone: warn }
+    metrics:
+      - { label: p99, value: 1.2 s, tone: bad }
+    changes:
+      - "! The database is now the bottleneck"
+      - "# Ask: is it reads or writes?"
+
+  - title: Cache the hot reads
+    kind: technique
+    body: >-
+      Most reads ask for a small, popular slice of the data. A **cache** in memory answers those in
+      about a millisecond, so they never reach the database. A 90% hit ratio cuts database reads
+      tenfold.
+    add: [cache]
+    status: {}
+    badges:
+      cache: { text: hit ratio 90%, tone: good }
+    flows:
+      - { edge: lb-app, dots: 4, speed: fast }
+      - { edge: app-cache, dots: 4, speed: fast, tone: good }
+      - { edge: app-db, dots: 1 }
+    metrics:
+      - { label: p99, value: 180 ms, tone: good }
+    changes:
+      - "+ Cache for hot reads"
+      - "= Database reads ÷ 10"
+
+  - title: Copy the database for reads
+    kind: technique
+    body: >-
+      Reads that miss the cache can go to **read replicas**: copies of the primary that receive
+      its changes a moment later. Writes still go to the primary. Replicas lag slightly behind, so
+      a user who just saved something should read their own write from the primary.
+    add: [replica]
+    badges:
+      replica: { text: lag ≈ 100 ms, tone: warn }
+    flows:
+      - { edge: app-cache, dots: 3, tone: good }
+      - { edge: app-rep, dots: 2 }
+      - { edge: app-db, dots: 1 }
+      - { edge: db-rep, dots: 1, speed: slow }
+    changes:
+      - "+ Read replica fed by async replication"
+      - "! Replica reads can be slightly stale"
+
+  - title: Take slow work off the request path
+    kind: technique
+    body: >-
+      Sending emails, resizing images or generating reports does not need to finish before the
+      user sees a response. Put a job on a **queue** and return. **Workers** pick it up in the
+      background and can be scaled on their own.
+    add: [queue, worker]
+    flows:
+      - { edge: lb-app, dots: 3 }
+      - { edge: app-q, dots: 2 }
+      - { edge: q-w, dots: 2 }
+      - { edge: app-cache, dots: 2, tone: good }
+    changes:
+      - "+ Job queue and workers"
+      - "= Requests return in milliseconds; slow work happens later"
+
+  - title: "Case: traffic grows 10× again"
+    kind: case
+    body: >-
+      App servers: add more. Cache and replicas: add more. But every **write** still lands on one
+      primary, and it is at its limit. This is the point where you **shard**: split the data so
+      each database owns part of the writes. Do it last, because it is the hardest step to undo.
+    status: { db: hot }
+    badges:
+      app: { text: ×40, tone: good }
+      db: { text: writes at the limit, tone: bad }
+    flows:
+      - { edge: u-lb, dots: 5, speed: fast }
+      - { edge: lb-app, dots: 5, speed: fast }
+      - { edge: app-db, dots: 5, speed: fast, tone: bad }
+      - { edge: app-cache, dots: 3, tone: good }
+      - { edge: app-rep, dots: 2 }
+    changes:
+      - "~ App, cache and replicas scale by adding copies"
+      - "! Writes on one primary are the next ceiling"
+      - "+ Next step: shard the data (see Sharding)"
+
+  - title: Design for 10×, not 1000×
+    kind: tradeoff
+    body: >-
+      Each new piece adds failure modes, cost and debugging time. Build for roughly ten times
+      today's load, measure, and know what you would change next. In an interview, say what
+      breaks first and what you would add then, instead of drawing every box on day one.
+    status: {}
+    flows:
+      - { edge: u-lb, dots: 3 }
+      - { edge: lb-app, dots: 3 }
+      - { edge: app-cache, dots: 2, tone: good }
+      - { edge: app-db, dots: 1 }
+    changes:
+      - "# More boxes = more things that can fail"
+      - "= Plan the next step, do not pre-build it"
+
+  - title: Recap
+    kind: recap
+    body: >-
+      Scale up until it stops being cheap, then scale out with stateless servers. The data tier is
+      the hard part: cache hot reads, add replicas for the rest, push slow work to queues, and
+      shard only when writes outgrow one machine.
+    flows:
+      - { edge: u-lb, dots: 3 }
+      - { edge: lb-app, dots: 3 }
+      - { edge: app-cache, dots: 2, tone: good }
+      - { edge: app-rep, dots: 1 }
+      - { edge: app-db, dots: 1 }
+      - { edge: app-q, dots: 1 }
+      - { edge: q-w, dots: 1 }
+    changes:
+      - "= Stateless app tier behind a load balancer"
+      - "= Cache → replicas → queues → shards, in that order"
+
+takeaways:
+  - "**Vertical** scaling is simple but has a ceiling; **horizontal** scaling needs stateless servers."
+  - Taking state out of the app tier moves it to the **data tier**, which is the hard part.
+  - "Relieve the database in order: **cache**, **read replicas**, **queues** for slow work, then **sharding** for writes."
+  - Replicas lag, so read-your-own-writes needs the primary.
+  - Design for about **10×**, and say what breaks next.
+
+quiz:
+  - q: You add four app servers but users keep getting logged out. What went wrong?
+    options:
+      - The load balancer is too slow
+      - Sessions are stored in each server's memory
+      - The database needs replicas
+      - The servers are too small
+    answer: 1
+    why: Horizontal scaling needs stateless servers. Sessions must move to a shared store so any server can handle any request.
+  - q: The database is at 90% CPU and 95% of its queries are reads. What do you try first?
+    options: [Shard it, A cache and read replicas, A bigger load balancer, More app servers]
+    answer: 1
+    why: Read pressure is cheapest to relieve with a cache and replicas. Sharding is for when writes or size outgrow one machine.
+  - q: A user updates their profile, refreshes, and sees the old version. Reads go to a replica. Why?
+    options:
+      - The cache is full
+      - Replication lag; read your own writes from the primary
+      - The load balancer cached the page
+      - The write failed
+    answer: 1
+    why: Replicas apply changes slightly later. Route a user's reads to the primary for a short time after they write.
+  - q: Which of these should not run inside the user's request?
+    options:
+      - Checking the password
+      - Saving the order row
+      - Generating a PDF invoice and emailing it
+      - Validating the input
+    answer: 2
+    why: The user does not need to wait for the PDF or email. Queue it and let a worker do it.
+
+interview:
+  ask:
+    - How many users today, and how fast is that growing?
+    - What is the peak request rate, and is it read-heavy or write-heavy?
+    - Which features need fresh data, and which can be a little stale?
+    - What latency and availability targets do we have?
+  say:
+    - "I'll keep the app tier stateless behind a load balancer so we can autoscale it."
+    - "The database is the real bottleneck. Reads are 20:1, so a cache and read replicas come first; I'd shard only if writes demand it."
+    - "Thumbnails and emails go on a queue so requests stay fast."
+  followUps:
+    - q: What breaks first when traffic grows 10×?
+      a: Usually the database, often its write path or connection count. App servers scale by adding copies; the primary cannot. Then hot keys in the cache, then anything single-instance such as a scheduler.
+    - q: Where is state kept, and how does a new server get it?
+      a: Sessions in a shared store such as Redis, files in object storage, data in the database. A new server needs only config and code, so it can start taking traffic as soon as it passes its health check.
+    - q: How does the system behave during a deploy?
+      a: Roll servers a few at a time. The load balancer drains each one before it restarts and only sends traffic again once health checks pass, so capacity never drops below what peak needs.
+  redFlags:
+    - Starting with microservices and sharding for a product with a few thousand users.
+    - Scaling out servers that keep sessions or files on local disk.
+    - Not saying what the bottleneck is before adding a component.
+  numbers:
+    - One app server typically handles a few hundred to a few thousand requests/s.
+    - Design for about 10× current peak.

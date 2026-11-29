@@ -1,0 +1,287 @@
+title: Load balancing
+hook: One server is a ceiling and a single point of failure. Put a front door in front of many.
+minutes: 8
+learn:
+  - Why one server stops being enough
+  - Round robin, least connections and power of two choices
+  - How health checks route around a dead server
+  - Why stateless servers make scaling out easy
+  - L4 versus L7, and who balances the balancer
+
+diagram:
+  nodes:
+    - { id: users, type: web_client, label: Users, sub: browsers + apps, x: 0, y: 1 }
+    - { id: lb, type: load_balancer, label: Load balancer, sub: one public address, x: 1, y: 1 }
+    - { id: lb2, type: load_balancer, label: Standby LB, sub: takes over the IP, x: 1, y: 2.2 }
+    - { id: app1, type: service, label: App server 1, x: 2, y: 0 }
+    - { id: app2, type: service, label: App server 2, x: 2, y: 1 }
+    - { id: app3, type: service, label: App server 3, x: 2, y: 2 }
+    - { id: sessions, type: cache, label: Session store, sub: Redis, x: 3, y: 0.3 }
+    - { id: db, type: sql_db, label: Database, x: 3, y: 1.7 }
+  edges:
+    - { id: direct, from: users, to: app1, label: HTTPS, manual: true }
+    - { id: u-lb, from: users, to: lb, label: HTTPS }
+    - { id: lb-a1, from: lb, to: app1 }
+    - { id: lb-a2, from: lb, to: app2 }
+    - { id: lb-a3, from: lb, to: app3 }
+    - { id: a1-db, from: app1, to: db }
+    - { id: a2-db, from: app2, to: db }
+    - { id: a3-db, from: app3, to: db }
+    - { id: a1-s, from: app1, to: sessions, manual: true }
+    - { id: a2-s, from: app2, to: sessions, manual: true }
+    - { id: a3-s, from: app3, to: sessions, manual: true }
+    - { id: u-lb2, from: users, to: lb2, label: on failover, async: true, manual: true }
+
+steps:
+  - title: One server does everything
+    kind: setup
+    body: >-
+      Your shop runs on a single app server that talks to a database. Every request goes
+      straight to it. At a few hundred requests per second this is perfectly fine, and it is
+      the right place to start.
+    add: [users, app1, db, direct]
+    flows:
+      - { edge: direct, dots: 2 }
+      - { edge: a1-db, dots: 1 }
+    metrics:
+      - { label: traffic, value: 300 req/s }
+      - { label: CPU, value: 35%, tone: good }
+    changes:
+      - "+ 1 app server, 1 database"
+      - "= p99 latency 120 ms"
+
+  - title: Launch day fills the box
+    kind: problem
+    body: >-
+      A marketing email goes out and traffic jumps tenfold. The server's CPU is pinned, requests
+      queue up, and latency climbs from milliseconds to seconds. Buying a bigger machine buys
+      time, but there is always a biggest machine, and if this one reboots the whole shop is down.
+    status: { app1: hot }
+    badges: { app1: { text: CPU 98%, tone: bad } }
+    flows:
+      - { edge: direct, dots: 5, speed: fast, tone: warn }
+      - { edge: a1-db, dots: 2, tone: warn }
+    metrics:
+      - { label: traffic, value: "3,000 req/s", tone: warn }
+      - { label: p99, value: 2.4 s, tone: bad }
+    changes:
+      - "~ Traffic 300 → 3,000 req/s"
+      - "! One server is both the ceiling and a single point of failure"
+    tip: Scaling up (a bigger box) has a hard limit. Scaling out (more boxes) does not, but needs something to spread the work.
+
+  - title: More servers behind one front door
+    kind: technique
+    body: >-
+      Run several identical app servers and put a **load balancer** in front. Users only ever see
+      the balancer's address; DNS points there. The balancer forwards each request to one of the
+      servers, so adding capacity is just adding another server to its list.
+    remove: [direct]
+    add: [lb, app2, app3]
+    flows:
+      - { edge: u-lb, dots: 4, speed: fast }
+      - { edge: lb-a1, dots: 1 }
+      - { edge: lb-a2, dots: 1 }
+      - { edge: lb-a3, dots: 1 }
+    badges:
+      app1: { text: CPU 35%, tone: good }
+      app2: { text: CPU 35%, tone: good }
+      app3: { text: CPU 35%, tone: good }
+    metrics:
+      - { label: p99, value: 130 ms, tone: good }
+    changes:
+      - "+ Load balancer with one public address"
+      - "+ App servers 2 and 3"
+      - "= Each server carries a third of the load"
+    tip: Clients never learn the servers' addresses, so servers can come and go freely.
+
+  - title: Round robin takes turns
+    kind: technique
+    body: >-
+      The simplest policy is **round robin**: request 1 to server 1, request 2 to server 2, and so
+      on. It needs no state and works well when every request costs about the same. If one machine
+      is twice as big, **weighted round robin** sends it twice as many.
+    flows:
+      - { edge: u-lb, dots: 3 }
+      - { edge: lb-a1, dots: 1 }
+      - { edge: lb-a2, dots: 1 }
+      - { edge: lb-a3, dots: 1 }
+    badges: { app1: "1, 4, 7…", app2: "2, 5, 8…", app3: "3, 6, 9…" }
+    changes:
+      - "~ Policy: round robin"
+      - "# Weighted round robin for servers of different sizes"
+
+  - title: "Case: not every request costs the same"
+    kind: case
+    body: >-
+      Some requests export a 2 GB report; most render a page in 20 ms. Round robin keeps handing
+      server 2 its turn even while it grinds through three exports. Better policies look at load:
+      **least connections** picks the server with the fewest open requests, and **power of two
+      choices** samples two servers at random and takes the less busy one, which is nearly as good
+      and needs no global view.
+    status: { app2: hot }
+    badges:
+      app2: { text: 3 exports running, tone: bad }
+      lb: least connections
+    flows:
+      - { edge: u-lb, dots: 3 }
+      - { edge: lb-a1, dots: 2 }
+      - { edge: lb-a3, dots: 2 }
+    changes:
+      - "~ Policy: round robin → least connections"
+      - "= Busy server 2 gets new work only when it frees up"
+    tip: Use least connections (or power of two choices) when request cost varies a lot.
+
+  - title: A server dies, users never notice
+    kind: technique
+    body: >-
+      Every few seconds the balancer calls each server's `/health` endpoint. After a few failures
+      in a row it takes that server out of rotation, and puts it back once checks pass again.
+      Requests already in flight to the dead server may fail, so clients should retry idempotent
+      calls.
+    status: { app3: down }
+    badges: { app3: { text: failing /health, tone: bad } }
+    flows:
+      - { edge: u-lb, dots: 3 }
+      - { edge: lb-a1, dots: 2 }
+      - { edge: lb-a2, dots: 2 }
+    metrics:
+      - { label: healthy, value: 2 / 3, tone: warn }
+      - { label: errors, value: 0.1%, tone: good }
+    changes:
+      - "! App server 3 stops answering"
+      - "~ Health check fails 3× (every 5 s) → removed from rotation"
+      - "= Traffic splits across servers 1 and 2"
+    tip: Keep N+1 capacity, so losing one server does not overload the rest.
+
+  - title: Keep the servers stateless
+    kind: insight
+    body: >-
+      If server 1 keeps your login session in its own memory, the next request landing on server
+      2 logs you out. **Sticky sessions** (always route a user to the same server) patch this but
+      make load uneven and lose sessions when a server dies. The cleaner fix is to keep servers
+      **stateless**: move sessions to a shared store, so any server can handle any request.
+    add: [a1-s, a2-s, a3-s, sessions]
+    status: {}
+    flows:
+      - { edge: u-lb, dots: 3 }
+      - { edge: lb-a1, dots: 1 }
+      - { edge: lb-a2, dots: 1 }
+      - { edge: lb-a3, dots: 1 }
+      - { edge: a2-s, dots: 1 }
+    badges: { sessions: { text: "session:alice → cart", tone: good } }
+    changes:
+      - "+ Shared session store"
+      - "~ App servers hold no user state"
+      - "= Any server can serve any request; autoscaling is trivial"
+    tip: Stateless servers are what make scaling out boring, and boring is good.
+
+  - title: Layer 4 or layer 7?
+    kind: tradeoff
+    body: >-
+      An **L4** balancer routes on IP and port. It is very fast and never reads the request, so it
+      can pass TLS straight through. An **L7** balancer understands HTTP: it terminates TLS, routes
+      `/api` and `/images` to different pools, adds headers, and can retry. Most web apps use L7 at
+      the edge and L4 where raw throughput matters.
+    badges: { lb: "L7: /api → app pool" }
+    flows:
+      - { edge: u-lb, dots: 2 }
+      - { edge: lb-a1, dots: 1 }
+      - { edge: lb-a2, dots: 1 }
+      - { edge: lb-a3, dots: 1 }
+    changes:
+      - "# L4: connections, fastest, content-blind"
+      - "# L7: requests, smart routing, TLS termination"
+
+  - title: Who balances the balancer?
+    kind: problem
+    body: >-
+      The balancer is now the single point of failure. Run a **standby** that watches the active
+      one and takes over its address in seconds if it stops responding (active-passive), or use a
+      managed balancer that already spans several availability zones. Across regions, DNS-based
+      global balancing sends each user to the nearest healthy region.
+    add: [lb2, u-lb2]
+    status: { lb: focus }
+    badges: { lb2: standby }
+    flows:
+      - { edge: u-lb, dots: 3 }
+      - { edge: lb-a1, dots: 1 }
+      - { edge: lb-a2, dots: 1 }
+      - { edge: lb-a3, dots: 1 }
+    changes:
+      - "+ Standby balancer sharing a floating address"
+      - "# Across regions: geo DNS / anycast"
+
+  - title: Recap
+    kind: recap
+    body: >-
+      A load balancer gives many stateless servers one address, spreads work with a policy that
+      suits the traffic, and steers around failures with health checks. The balancer itself must
+      be redundant too.
+    status: {}
+    flows:
+      - { edge: u-lb, dots: 3 }
+      - { edge: lb-a1, dots: 1 }
+      - { edge: lb-a2, dots: 1 }
+      - { edge: lb-a3, dots: 1 }
+    changes:
+      - "= Scale out by adding servers"
+      - "= Survive a dead server with health checks"
+      - "= Survive a dead balancer with a standby"
+
+takeaways:
+  - A load balancer gives many servers **one address** and spreads requests across them.
+  - "**Round robin** for uniform requests; **least connections** or **power of two choices** when cost varies."
+  - "**Health checks** remove dead servers automatically; keep N+1 capacity."
+  - "**Stateless** servers (sessions in a shared store) let you add and remove servers freely."
+  - "**L7** routes by path and header; **L4** is faster and content-blind. The balancer needs a standby."
+
+quiz:
+  - q: Requests vary from 20 ms page views to 30 s report exports. Which policy spreads load best?
+    options: [Round robin, Least connections, Random, Hash of the client IP]
+    answer: 1
+    why: Least connections looks at how busy each server is right now, so long exports stop piling onto one server.
+  - q: Users get logged out at random after you add a second server. What is the cleanest fix?
+    options:
+      - Turn on sticky sessions
+      - Move sessions to a shared store such as Redis
+      - Make the servers bigger
+      - Lower the health-check interval
+    answer: 1
+    why: Sticky sessions hide the problem and make load uneven. A shared session store makes every server able to handle every request.
+  - q: You need to send /api and /static to different server pools. Which balancer do you need?
+    options: ["L4 (TCP)", "L7 (HTTP)", DNS round robin, "None: servers can redirect"]
+    answer: 1
+    why: Only an L7 balancer reads the HTTP path, so only it can route by path.
+  - q: How does a load balancer find out a server has died?
+    options:
+      - The server sends a goodbye message
+      - Periodic health checks fail several times in a row
+      - Users report errors
+      - DNS stops resolving
+    answer: 1
+    why: The balancer probes a health endpoint on a schedule and removes servers after consecutive failures.
+
+interview:
+  ask:
+    - Roughly how many requests per second at peak, and how spiky is it?
+    - Do requests vary a lot in cost (uploads, exports, streaming)?
+    - Do we need long-lived connections such as WebSockets?
+    - One region or several?
+  say:
+    - "I'll put an L7 load balancer in front of stateless app servers, with sessions in Redis, so we can autoscale the pool."
+    - "Health checks every 5 seconds, out after 3 failures, and we keep N+1 capacity per zone."
+    - "Least-outstanding-requests routing, because export requests are much heavier than page views."
+  followUps:
+    - q: What happens to WebSocket connections when you add a server?
+      a: Existing connections stay where they are; only new ones spread. Rebalance slowly by asking clients to reconnect, and use least connections so new servers fill up first.
+    - q: How do you deploy without dropping requests?
+      a: Drain the server first. The balancer stops sending new requests, waits for in-flight ones to finish, then the server restarts and rejoins after its health check passes.
+    - q: What if the load balancer itself fails?
+      a: Run it as an active-passive pair with a floating IP, or use a managed balancer that spans zones. Across regions, use DNS or anycast to fail over.
+  redFlags:
+    - Drawing a single load balancer and calling the design highly available.
+    - Keeping sessions in app-server memory and then scaling out.
+    - Picking round robin without asking whether requests cost the same.
+  numbers:
+    - A health check every 5–10 s, with 2–3 failures before removal, is a common default.
+    - Plan for N+1 per zone, so you survive losing a server at peak.
